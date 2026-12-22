@@ -1,61 +1,38 @@
 import type { CountryEntry } from '../../types';
-import { FACTS_ACCENT, formatArea, formatPopulation, getFunFacts, getStats } from '../../lib/facts';
+import { formatArea, formatPopulation, getFunFacts, getStats } from '../../lib/facts';
 
-const eyebrow = {
-  fontSize: 10, letterSpacing: '0.14em', textTransform: 'uppercase' as const,
-  fontWeight: 800, fontFamily: 'var(--ff-u)',
-};
-
-// The headline facts, in a fixed order so they become familiar: population and
-// government first, then capital, size, languages and money.
+// The headline facts, in a fixed order so they become familiar.
 export function KeyStats({ country, compact = false }: { country: CountryEntry; compact?: boolean }) {
   const s = getStats(country.id);
   if (!s) return null;
+  const extra = s.languages.length - 4;
   const rows: [string, string][] = [
     ['Population', formatPopulation(s.population)],
     ['Government', s.government],
     ['Capital', country.capital],
-    ['Area', `${formatArea(s.area)}${s.landlocked ? ' · landlocked' : ''}`],
-    ['Language' + (s.languages.length > 1 ? 's' : ''), s.languages.slice(0, 4).join(', ') + (s.languages.length > 4 ? ` +${s.languages.length - 4} more` : '')],
-    ['Currency', s.currency ?? '—'],
+    ['Area', `${formatArea(s.area)}${s.landlocked ? ', landlocked' : ''}`],
+    [s.languages.length > 1 ? 'Languages' : 'Language', s.languages.slice(0, 4).join(', ') + (extra > 0 ? ` and ${extra} more` : '')],
+    ['Currency', s.currency ?? 'None'],
   ];
-  const shown = compact ? rows.slice(0, 2) : rows;
   return (
-    <div style={{
-      display: 'grid', gridTemplateColumns: compact ? '1fr 1fr' : 'repeat(2, minmax(0, 1fr))',
-      gap: compact ? 8 : '12px 14px',
-    }}>
-      {shown.map(([label, value]) => (
-        <div key={label} style={{ minWidth: 0 }}>
-          <div style={{ ...eyebrow, fontSize: 9.5, color: 'var(--t3)', marginBottom: 3 }}>{label}</div>
-          <div style={{
-            fontSize: compact ? 12.5 : 13.5, color: 'var(--t1)', fontFamily: 'var(--ff-u)',
-            lineHeight: 1.35, overflowWrap: 'anywhere',
-          }}>
-            {value}
-          </div>
+    <dl className="grid grid-cols-2 gap-x-5 gap-y-3">
+      {(compact ? rows.slice(0, 2) : rows).map(([label, value]) => (
+        <div key={label} className="min-w-0">
+          <dt className="text-[15px] muted">{label}</dt>
+          <dd className="font-medium leading-snug" style={{ overflowWrap: 'anywhere' }}>{value}</dd>
         </div>
       ))}
-    </div>
+    </dl>
   );
 }
 
-// "Did you know?" — one fun fact, used to sprinkle facts through other modes.
-export function DidYouKnow({ country, fact, style }: { country: CountryEntry; fact: string; style?: React.CSSProperties }) {
+// One fun fact, used to sprinkle facts through other modes.
+export function DidYouKnow({ country, fact }: { country: CountryEntry; fact: string }) {
   return (
-    <div style={{
-      padding: '10px 13px', borderRadius: 10,
-      background: FACTS_ACCENT.tint, border: `2px solid ${FACTS_ACCENT.line}`,
-      animation: 'fade-up 0.3s ease forwards',
-      ...style,
-    }}>
-      <div style={{ ...eyebrow, color: FACTS_ACCENT.text, marginBottom: 5 }}>
-        Did you know? · {country.name}
-      </div>
-      <div style={{ fontSize: 12.5, color: 'var(--t2)', fontFamily: 'var(--ff-u)', lineHeight: 1.5 }}>
-        {fact}
-      </div>
-    </div>
+    <>
+      <p className="font-bold" style={{ color: 'var(--ink)' }}>{country.name}</p>
+      <p className="leading-snug" style={{ color: 'var(--text-2)' }}>{fact}</p>
+    </>
   );
 }
 
@@ -63,47 +40,23 @@ export function FactCard({ country }: { country: CountryEntry }) {
   const s = getStats(country.id);
   const facts = getFunFacts(country.id);
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 18, animation: 'fade-up 0.3s ease forwards' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+    <div className="flex flex-col gap-5">
+      <div className="flex items-center gap-4">
         {country.alpha2 && (
-          <img
-            src={`/flags/${country.alpha2}.svg`}
-            alt={`Flag of ${country.name}`}
-            width={52}
-            height={52}
-            style={{ flexShrink: 0, borderRadius: '50%', border: '2px solid var(--ink)', objectFit: 'cover' }}
-          />
+          <img className="flag" src={`/flags/${country.alpha2}.svg`} alt={`Flag of ${country.name}`} width={56} height={56} />
         )}
-        <div style={{ minWidth: 0 }}>
-          <h3 style={{ fontFamily: 'var(--ff-d)', fontSize: 26, fontWeight: 700, color: 'var(--t1)', lineHeight: 1.15 }}>
-            {country.name}
-          </h3>
-          <div style={{ fontSize: 12, color: 'var(--t3)', fontFamily: 'var(--ff-u)', marginTop: 3 }}>
-            {s?.subregion ?? country.region}{s?.demonym ? ` · people are ${s.demonym}` : ''}
-          </div>
+        <div className="min-w-0">
+          <h2 className="text-[27px]">{country.name}</h2>
+          <p className="muted">
+            {s?.subregion ?? country.region}{s?.demonym ? `. People are ${s.demonym}.` : ""}
+          </p>
         </div>
       </div>
-
-      <div style={{ padding: '14px 15px', border: '2px solid var(--border)', borderRadius: 10, background: 'var(--bg)' }}>
-        <div style={{ ...eyebrow, color: 'var(--t3)', marginBottom: 11 }}>Key facts</div>
-        <KeyStats country={country} />
-      </div>
-
+      <KeyStats country={country} />
       {facts.length > 0 && (
-        <div>
-          <div style={{ ...eyebrow, color: FACTS_ACCENT.text, marginBottom: 9 }}>Interesting facts</div>
-          <ul style={{ listStyle: 'none', padding: 0, margin: 0, display: 'flex', flexDirection: 'column', gap: 9 }}>
-            {facts.map(f => (
-              <li key={f} style={{
-                display: 'flex', gap: 9, fontSize: 13, color: 'var(--t2)',
-                fontFamily: 'var(--ff-u)', lineHeight: 1.5,
-              }}>
-                <span style={{ color: FACTS_ACCENT.text, flexShrink: 0 }}>✦</span>
-                <span>{f}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
+        <ul className="flex list-disc flex-col gap-2 pl-5 leading-snug marker:text-[var(--line-strong)]">
+          {facts.map((f) => <li key={f}>{f}</li>)}
+        </ul>
       )}
     </div>
   );

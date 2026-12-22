@@ -1,350 +1,78 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { geoArea } from 'd3-geo';
-import type { GlobeMethods } from 'react-globe.gl';
+import maplibregl from 'maplibre-gl';
 import type { CountryColorState } from '../../types';
-import { loadGlobeGeometry, resolveCountryAt } from '../../lib/globeGeometry';
-import type { GlobeGeometryData } from '../../lib/globeGeometry';
-import { INK, OCEAN, loadGlobeTextureCanvas } from '../../lib/globeTexture';
-import type { Material } from 'three';
-
-type GlobeModule = typeof import('react-globe.gl');
+import { ATLAS, angularDistance, scaleForZoom, zoomForScale } from '../../lib/atlas';
+import { getGlobe, setOutline } from '../../lib/globe';
+import type { Globe } from '../../lib/globe';
+import type { MapPadding } from '../ui/Stage';
 
 interface GlobeMapProps {
   colorMap?: Record<string, CountryColorState>;
   currentId?: string | null;
+  // Slowly turning backdrop: no controls, no target.
   decorative?: boolean;
+  // Bump to move to currentId. Every bump ends in onTargetReady(token).
   focusToken?: number;
-  // Locate mode: don't move the camera on prompt changes (the fly-to would give
-  // the answer away). Every focusToken bump still settles via onTargetReady.
+  // Locate mode: leave the camera alone, because moving it would give the
+  // answer away.
   freezeFocus?: boolean;
-  // Locate mode: resolve clicks on the globe to a country id (null = ocean).
+  // Clicks resolve to a country id, or null for open sea.
   onLocateClick?: (id: string | null) => void;
   recenterToken?: number;
   onReady?: () => void;
   onTargetReady?: (token: number) => void;
-  promptIndex?: number;
-  size?: number;
+  // Parts of the map covered by panels; the target is centred in what's left.
+  padding?: MapPadding;
 }
 
-interface RingDatum {
-  id: string;
-  lat: number;
-  lng: number;
-  state: CountryColorState;
-  overlayScale: number;
-  // Too small to spot at globe scale (Malta, Andorra...) — gets a marker dot.
-  small: boolean;
-}
+const NO_PADDING: MapPadding = { top: 0, right: 0, bottom: 0, left: 0 };
+const NO_COLORS: Record<string, CountryColorState> = {};
+const FLY_MS = 750;
+const BEACON_PX = 46;
+const LOAD_TIMEOUT_MS = 12_000;
+const TURN_DEGREES_PER_SECOND = 3;
+const SLOW_FRAME_MS = 70;
+const TURN_FRAME_MS = 33;
 
-interface PathDatum {
-  id: string;
-  alpha3: string;
-  points: Array<{ lat: number; lng: number }>;
-}
+const isTargetState = (s?: CountryColorState) => s === 'current' || s === 'teaching';
 
-const VIEWPOINTS = {
-  decorative: { altitude: 2.2, lat: 18, lng: -24 },
-  focus: { altitude: 1.45 },
-  overview: { altitude: 2.05, lat: 14, lng: -18 },
-};
+type Point = { x: number; y: number };
 
-const FOCUS_TRANSITION_MS = 120;
-const OVERVIEW_TRANSITION_MS = 90;
-const DECORATIVE_TRANSITION_MS = 1400;
-const SETTLE_PADDING_MS = 0;
+// Resolve a click to a country. Tiny nations win over whatever surrounds them,
+// and get a generous near-miss radius, so they are as fair to find as Brazil.
+function countryAt({ map }: Globe, point: Point, touch: boolean): string | null {
+  const at = (layer: string, pad = 0): string | null => {
+    const area: [[number, number], [number, number]] = [[point.x - pad, point.y - pad], [point.x + pad, point.y + pad]];
+    const hit = map.queryRenderedFeatures(area, { layers: [layer] })[0];
+    return (hit?.properties?.id as string | undefined) ?? null;
+  };
 
-const COLOR_STYLES: Record<CountryColorState, {
-  altitude: number;
-  cap: string;
-  point: string;
-  ring: string;
-  side: string;
-  stroke: string;
-  border: string;
-  borderWidth: number;
-}> = {
-  default: {
-    altitude: 0.002,
-    cap: 'rgba(255, 255, 255, 0)',
-    point: 'rgba(0,0,0,0)',
-    ring: 'rgba(0,0,0,0)',
-    side: 'rgba(0, 0, 0, 0)',
-    stroke: 'rgba(31, 26, 46, 0.4)',
-    border: INK,
-    borderWidth: 0.075,
-  },
-  current: {
-    altitude: 0.004,
-    cap: '#ff8f8f',
-    point: '#ffffff',
-    ring: 'rgba(255, 143, 143, 0.9)',
-    side: 'rgba(0, 0, 0, 0)',
-    stroke: INK,
-    border: INK,
-    borderWidth: 0.2,
-  },
-  correct: {
-    altitude: 0.004,
-    cap: '#7fe0a4',
-    point: '#d9f5cb',
-    ring: 'rgba(127, 224, 164, 0.85)',
-    side: 'rgba(0, 0, 0, 0)',
-    stroke: INK,
-    border: INK,
-    borderWidth: 0.15,
-  },
-  skipped: {
-    altitude: 0.004,
-    cap: '#ffc37a',
-    point: '#ffe3b8',
-    ring: 'rgba(255, 195, 122, 0.85)',
-    side: 'rgba(0, 0, 0, 0)',
-    stroke: INK,
-    border: INK,
-    borderWidth: 0.14,
-  },
-  wrong: {
-    altitude: 0.004,
-    cap: '#d9667c',
-    point: '#ffd6d6',
-    ring: 'rgba(217, 102, 124, 0.85)',
-    side: 'rgba(0, 0, 0, 0)',
-    stroke: INK,
-    border: INK,
-    borderWidth: 0.15,
-  },
-  teaching: {
-    altitude: 0.004,
-    cap: '#85b4ff',
-    point: '#d6e6ff',
-    ring: 'rgba(133, 180, 255, 0.9)',
-    side: 'rgba(0, 0, 0, 0)',
-    stroke: INK,
-    border: INK,
-    borderWidth: 0.16,
-  },
-  // Learn mode: neighbours of the country being taught — a soft lilac that reads
-  // as "context", clearly subordinate to the bright blue teaching highlight.
-  neighbor: {
-    altitude: 0.004,
-    cap: 'rgba(205, 180, 255, 0.85)',
-    point: 'rgba(0,0,0,0)',
-    ring: 'rgba(0,0,0,0)',
-    side: 'rgba(0, 0, 0, 0)',
-    stroke: INK,
-    border: INK,
-    borderWidth: 0.11,
-  },
-};
+  const exact = at('land');
+  const center = map.getCenter();
+  const pxPerDegree = scaleForZoom(map.getZoom(), center.lat);
+  if (exact && ATLAS[exact] && ATLAS[exact].extent * pxPerDegree < 28) return exact;
 
-let globeModulePromise: Promise<GlobeModule> | null = null;
-
-function loadGlobeModule(): Promise<GlobeModule> {
-  if (!globeModulePromise) {
-    globeModulePromise = import('react-globe.gl');
-  }
-
-  return globeModulePromise;
-}
-
-function normalizeLng(lng: number): number {
-  return ((((lng + 180) % 360) + 360) % 360) - 180;
-}
-
-function GlobeShell({ decorative, size }: { decorative?: boolean; size?: number }) {
-  const shellSize = size ?? 420;
-
-  return (
-    <div
-      style={{
-        position: 'absolute',
-        inset: 0,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-      }}
-    >
-      <div
-        style={{
-          width: shellSize,
-          height: shellSize,
-          maxWidth: decorative ? '78%' : '82%',
-          maxHeight: decorative ? '78%' : '82%',
-          borderRadius: '50%',
-          background: OCEAN,
-          border: `4px solid ${INK}`,
-          boxShadow: `6px 6px 0 ${INK}`,
-        }}
-      />
-    </div>
-  );
-}
-
-function afterPaint(callback: () => void): void {
-  requestAnimationFrame(() => requestAnimationFrame(callback));
-}
-
-
-interface SharpenableTexture {
-  anisotropy?: number;
-  generateMipmaps?: boolean;
-  needsUpdate?: boolean;
-}
-
-interface SharpenableMaterial {
-  map?: SharpenableTexture | null;
-  bumpMap?: SharpenableTexture | null;
-  needsUpdate?: boolean;
-}
-
-// Apply render-quality settings to the live globe. In high-quality mode we crank
-// texture anisotropy (keeps the painted map sharp at grazing angles,
-// where countries otherwise go blurry) and use the device pixel ratio (clamped
-// at 2). Performance mode drops both — anisotropy to 1 and pixel ratio to 1 —
-// which is the real FPS lever. No extra assets are loaded either way.
-// Returns true once the globe texture exists (so callers can stop polling).
-function applyGlobeQuality(globe: GlobeMethods, highQuality: boolean): boolean {
-  const renderer = globe.renderer?.();
-  // globeMaterial() exists at runtime but isn't in react-globe.gl's typings.
-  const material = (globe as unknown as { globeMaterial?: () => SharpenableMaterial })
-    .globeMaterial?.();
-  if (!renderer || !material) {
-    return false;
-  }
-
-  const maxAnisotropy = renderer.capabilities?.getMaxAnisotropy?.() ?? 1;
-  const targetAnisotropy = highQuality ? maxAnisotropy : 1;
-  const targetPixelRatio = highQuality ? Math.min(2, window.devicePixelRatio || 1) : 1;
-
-  if (renderer.getPixelRatio?.() !== targetPixelRatio) {
-    renderer.setPixelRatio(targetPixelRatio);
-
-    // react-globe.gl renders through an EffectComposer, which holds its own
-    // render targets — its pixel ratio/size must be updated too or the change
-    // is invisible.
-    const composer = globe.postProcessingComposer?.() as
-      | { setPixelRatio?: (ratio: number) => void; setSize?: (w: number, h: number) => void }
-      | undefined;
-    composer?.setPixelRatio?.(targetPixelRatio);
-
-    const el = renderer.domElement;
-    if (el) {
-      renderer.setSize(el.clientWidth, el.clientHeight, false);
-      composer?.setSize?.(el.clientWidth, el.clientHeight);
-    }
-  }
-
-  let textureReady = false;
-  for (const texture of [material.map, material.bumpMap]) {
-    if (texture) {
-      textureReady = true;
-      if (texture.anisotropy !== targetAnisotropy) {
-        texture.anisotropy = targetAnisotropy;
-        texture.generateMipmaps = true;
-        texture.needsUpdate = true;
+  const nearLand = exact ? null : at('land', touch ? 10 : 5);
+  let nearest: string | null = null;
+  // A dot reaches less far over land, or just off a coast, than in open water.
+  let best = exact || nearLand ? (touch ? 16 : 11) : (touch ? 30 : 22);
+  for (const [id, entry] of Object.entries(ATLAS)) {
+    if (!entry.dots || entry.extent * pxPerDegree > 28) continue;
+    for (const dot of entry.dots) {
+      if (angularDistance(dot, [center.lng, center.lat]) > 80) continue;
+      const p = map.project(dot);
+      const distance = Math.hypot(p.x - point.x, p.y - point.y);
+      if (distance < best) {
+        best = distance;
+        nearest = id;
       }
     }
   }
-
-  return textureReady;
-}
-
-// Inverted-hull outline: a slightly larger ink-colored sphere drawn back-faces
-// only, which shows up as a chunky rim around the globe silhouette.
-async function addGlobeOutline(globe: GlobeMethods): Promise<void> {
-  const THREE = await import('three');
-  const scene = globe.scene();
-  if (scene.getObjectByName('pop-globe-outline')) {
-    return;
-  }
-  const hull = new THREE.Mesh(
-    new THREE.SphereGeometry(globe.getGlobeRadius() * 1.014, 64, 64),
-    new THREE.MeshBasicMaterial({ color: INK, side: THREE.BackSide }),
-  );
-  hull.name = 'pop-globe-outline';
-  scene.add(hull);
-}
-
-function getFeatureBoundaryPaths(
-  feature: GlobeGeometryData['features'][number],
-): PathDatum['points'][] {
-  if (feature.geometry.type === 'Polygon') {
-    return feature.geometry.coordinates.map((ring) => (
-      ring.map(([lng, lat]) => ({ lat, lng }))
-    ));
-  }
-
-  return feature.geometry.coordinates.flatMap((polygon) => (
-    polygon.map((ring) => ring.map(([lng, lat]) => ({ lat, lng })))
-  ));
-}
-
-function getWrappedLngSpan(longitudes: number[]): number {
-  if (longitudes.length <= 1) {
-    return 0;
-  }
-
-  const normalized = longitudes
-    .map((lng) => ((lng % 360) + 360) % 360)
-    .sort((a, b) => a - b);
-
-  let maxGap = 0;
-
-  for (let index = 0; index < normalized.length; index += 1) {
-    const current = normalized[index];
-    const next = normalized[(index + 1) % normalized.length] + (index === normalized.length - 1 ? 360 : 0);
-    maxGap = Math.max(maxGap, next - current);
-  }
-
-  return 360 - maxGap;
-}
-
-function getFeatureOverlayScale(
-  feature: GlobeGeometryData['features'][number],
-): number {
-  const polygons = feature.geometry.type === 'Polygon' ? [feature.geometry.coordinates] : feature.geometry.coordinates;
-  const polygonCount = polygons.length;
-  const latitudes: number[] = [];
-  const longitudes: number[] = [];
-
-  for (const polygon of polygons) {
-    for (const ring of polygon) {
-      for (const [lng, lat] of ring) {
-        latitudes.push(lat);
-        longitudes.push(lng);
-      }
-    }
-  }
-
-  if (latitudes.length === 0 || longitudes.length === 0) {
-    return 1;
-  }
-
-  const latSpan = Math.max(...latitudes) - Math.min(...latitudes);
-  const lngSpan = getWrappedLngSpan(longitudes);
-  const maxSpan = Math.max(latSpan, lngSpan);
-
-  if (polygonCount >= 20 && maxSpan <= 12) {
-    return 0.22;
-  }
-
-  if (polygonCount >= 12 && maxSpan <= 18) {
-    return 0.34;
-  }
-
-  if (polygonCount >= 8 && maxSpan <= 24) {
-    return 0.48;
-  }
-
-  if (polygonCount >= 4 && maxSpan <= 12) {
-    return 0.62;
-  }
-
-  return 1;
+  return nearest ?? exact ?? nearLand ?? at('halo');
 }
 
 export const GlobeMap = memo(function GlobeMap({
-  colorMap = {},
+  colorMap = NO_COLORS,
   currentId = null,
   decorative = false,
   focusToken = 0,
@@ -353,460 +81,309 @@ export const GlobeMap = memo(function GlobeMap({
   recenterToken = 0,
   onReady,
   onTargetReady,
-  promptIndex = 0,
-  size,
+  padding = NO_PADDING,
 }: GlobeMapProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const globeRef = useRef<GlobeMethods | undefined>(undefined);
-  const readyRef = useRef(false);
-  const readyNotifiedRef = useRef(false);
-  const settleTimerRef = useRef<number | null>(null);
-  const sharpenTimerRef = useRef<number | null>(null);
-  const latestFocusTokenRef = useRef(focusToken);
-  const onReadyRef = useRef(onReady);
-  const onTargetReadyRef = useRef(onTargetReady);
-  const [globeModule, setGlobeModule] = useState<GlobeModule | null>(null);
-  const [globeGeometry, setGlobeGeometry] = useState<GlobeGeometryData | null>(null);
-  const [globeMaterial, setGlobeMaterial] = useState<Material | null>(null);
-  const highQualityRef = useRef(true);
-  const [dimensions, setDimensions] = useState(() => ({
-    height: size ?? 0,
-    width: size ?? 0,
-  }));
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [globe, setGlobe] = useState<Globe | null>(null);
+  const [failed, setFailed] = useState(false);
 
+  // Latest values for listeners that live as long as the map does.
+  const latest = useRef({ padding, onReady, onTargetReady, onLocateClick, currentId, decorative, freezeFocus });
   useEffect(() => {
-    let cancelled = false;
+    latest.current = { padding, onReady, onTargetReady, onLocateClick, currentId, decorative, freezeFocus };
+  });
+  // Whether the current view is one we chose, rather than one the user made.
+  const ownsCamera = useRef(true);
+  const onCountry = useRef(false);
 
-    loadGlobeModule().then((module) => {
-      if (!cancelled) {
-        setGlobeModule(module);
-      }
-    }).catch(() => undefined);
-
-    loadGlobeGeometry().then(async (geometry) => {
-      if (cancelled) {
-        return;
-      }
-      setGlobeGeometry(geometry);
-
-      // Paint the Pop Atlas map once and wrap it around the sphere unlit, so the
-      // candy colors stay exactly as authored from every angle.
-      const [THREE, canvas] = await Promise.all([
-        import('three'),
-        loadGlobeTextureCanvas(geometry),
-      ]);
-      if (cancelled) {
-        return;
-      }
-      const texture = new THREE.CanvasTexture(canvas);
-      texture.colorSpace = THREE.SRGBColorSpace;
-      setGlobeMaterial(new THREE.MeshBasicMaterial({ map: texture }));
-    }).catch(() => undefined);
-
+  // ── Borrow the shared map ──
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    let live = true;
+    let shared: Globe;
+    try {
+      shared = getGlobe();
+    } catch {
+      setFailed(true);
+      latest.current.onReady?.();
+      return;
+    }
+    host.prepend(shared.element);
+    shared.element.style.opacity = '0'; // until the camera is in place
+    shared.map.resize();
+    const timeout = window.setTimeout(() => { if (live) setFailed(true); }, LOAD_TIMEOUT_MS);
+    void shared.ready.then(() => {
+      window.clearTimeout(timeout);
+      if (!live) return;
+      setFailed(false);
+      setGlobe(shared);
+      latest.current.onReady?.();
+    });
     return () => {
-      cancelled = true;
+      live = false;
+      window.clearTimeout(timeout);
+      shared.map.stop();
+      if (shared.element.parentElement === host) shared.element.remove();
     };
-  }, [decorative]);
-
-  useEffect(() => () => {
-    if (settleTimerRef.current != null) {
-      window.clearTimeout(settleTimerRef.current);
-    }
-    if (sharpenTimerRef.current != null) {
-      window.clearInterval(sharpenTimerRef.current);
-    }
   }, []);
 
-  const scheduleSharpen = useCallback(() => {
-    const globe = globeRef.current;
-    if (!globe) {
-      return;
-    }
+  // ── Camera ──
+  const moveTo = useCallback((shared: Globe, id: string | null, animate: boolean) => {
+    const { map, element } = shared;
+    const pad = latest.current.padding;
+    const width = Math.max(160, element.clientWidth - pad.left - pad.right);
+    const height = Math.max(160, element.clientHeight - pad.top - pad.bottom);
+    const short = Math.min(width, height);
+    const entry = id ? ATLAS[id] : undefined;
 
-    if (applyGlobeQuality(globe, highQualityRef.current)) {
-      return;
-    }
+    const center: [number, number] = entry ? entry.c : [map.getCenter().lng, Math.max(-30, Math.min(35, map.getCenter().lat))];
+    // Overview: the whole disc, filling most of the free space.
+    const pxPerDegree = entry ? short / entry.span : (short * 0.57 * Math.PI) / 180;
+    const camera = { center, zoom: zoomForScale(pxPerDegree, center[1]), padding: pad };
 
-    // Texture may still be loading — poll briefly until it lands, then stop.
-    let attempts = 0;
-    if (sharpenTimerRef.current != null) {
-      window.clearInterval(sharpenTimerRef.current);
+    ownsCamera.current = true;
+    onCountry.current = Boolean(entry);
+    if (animate) map.flyTo({ ...camera, duration: FLY_MS, curve: 1.2 });
+    else map.jumpTo(camera);
+  }, []);
+
+  // In locate mode the camera must never give the answer away.
+  const focusId = useCallback(() => (latest.current.freezeFocus ? null : latest.current.currentId), []);
+
+  const hasMoved = useRef(false);
+  useEffect(() => {
+    if (!globe) return;
+    // In locate mode only step back from a country we zoomed to ourselves.
+    if (!freezeFocus || !hasMoved.current || (ownsCamera.current && onCountry.current)) {
+      moveTo(globe, freezeFocus ? null : currentId, hasMoved.current);
+      hasMoved.current = true;
+      globe.element.style.opacity = '1';
     }
-    sharpenTimerRef.current = window.setInterval(() => {
-      attempts += 1;
-      const current = globeRef.current;
-      if ((current && applyGlobeQuality(current, highQualityRef.current)) || attempts > 40) {
-        if (sharpenTimerRef.current != null) {
-          window.clearInterval(sharpenTimerRef.current);
-          sharpenTimerRef.current = null;
-        }
+    // Answering opens as soon as the highlight is on screen; no need to wait
+    // for the camera to land.
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => latest.current.onTargetReady?.(focusToken));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [globe, currentId, focusToken, freezeFocus, moveTo]);
+
+  useEffect(() => {
+    if (globe && recenterToken) moveTo(globe, focusId(), true);
+  }, [globe, recenterToken, moveTo, focusId]);
+
+  useEffect(() => {
+    if (!globe) return;
+    const { map } = globe;
+    // Only gestures carry an originalEvent.
+    const onMoveStart = (e: { originalEvent?: unknown }) => { if (e.originalEvent) ownsCamera.current = false; };
+    // Window resized or the on-screen keyboard opened: keep the target framed.
+    const onResize = () => {
+      if (ownsCamera.current && hasMoved.current) moveTo(globe, focusId(), false);
+    };
+    map.on('movestart', onMoveStart);
+    map.on('resize', onResize);
+    return () => {
+      map.off('movestart', onMoveStart);
+      map.off('resize', onResize);
+    };
+  }, [globe, moveTo, focusId]);
+
+  // The panel grew or shrank: keep the target centred in what is left.
+  const framed = useRef(padding);
+  useEffect(() => {
+    const before = framed.current;
+    framed.current = padding;
+    if (!globe || !hasMoved.current || !ownsCamera.current) return;
+    const shift = Math.max(Math.abs(before.left - padding.left), Math.abs(before.top - padding.top), Math.abs(before.bottom - padding.bottom));
+    if (shift > 24) moveTo(globe, focusId(), true);
+  }, [globe, padding, moveTo, focusId]);
+
+  // ── Colours ── Only what changed is sent to the GPU.
+  const painted = useRef<Record<string, CountryColorState>>({});
+  useEffect(() => {
+    if (!globe) return;
+    const { map } = globe;
+    const before = painted.current;
+    for (const id of new Set([...Object.keys(before), ...Object.keys(colorMap)])) {
+      if (before[id] === colorMap[id] || !ATLAS[id]) continue;
+      const s = colorMap[id] ?? 'default';
+      for (const source of ['land', 'halos', 'dots']) map.setFeatureState({ source, id }, { s });
+    }
+    const outlined = (colors: Record<string, CountryColorState>) => new Set(
+      Object.keys(colors).filter((id) => isTargetState(colors[id])).flatMap((id) => ATLAS[id]?.edges ?? []),
+    );
+    const was = outlined(before);
+    const now = outlined(colorMap);
+    if (was.size !== now.size || [...now].some((id) => !was.has(id))) void setOutline(map, now);
+    painted.current = colorMap;
+  }, [globe, colorMap]);
+
+  // Hand the map back clean.
+  useEffect(() => {
+    if (!globe) return;
+    return () => {
+      for (const source of ['land', 'halos', 'dots']) globe.map.removeFeatureState({ source });
+      void setOutline(globe.map, []);
+      painted.current = {};
+    };
+  }, [globe]);
+
+  // ── Beacon ── A fixed-size ring around targets too small to see.
+  const beaconId = currentId && isTargetState(colorMap[currentId]) && ATLAS[currentId]?.dots ? currentId : null;
+  useEffect(() => {
+    if (!globe || !beaconId) return;
+    const { map } = globe;
+    const entry = ATLAS[beaconId];
+    const element = document.createElement('div');
+    element.className = 'beacon';
+    element.innerHTML = '<i></i><i></i>';
+    const marker = new maplibregl.Marker({ element, opacityWhenCovered: '0' }).setLngLat(entry.c).addTo(map);
+    const size = Math.max(entry.extent, (entry.halo ?? 0) + (entry.halo ? entry.span * 0.044 : 0));
+    const update = () => {
+      element.classList.toggle('is-off', size * scaleForZoom(map.getZoom(), entry.c[1]) > BEACON_PX);
+    };
+    update();
+    map.on('zoom', update);
+    return () => {
+      map.off('zoom', update);
+      marker.remove();
+    };
+  }, [globe, beaconId]);
+
+  // ── Clicking and hovering ──
+  const clickable = Boolean(onLocateClick);
+  useEffect(() => {
+    if (!globe || !clickable) return;
+    const { map } = globe;
+    const canvas = map.getCanvas();
+    let hovered: string | null = null;
+    let frame = 0;
+
+    const setHover = (id: string | null) => {
+      if (id === hovered) return;
+      for (const source of ['land', 'dots']) {
+        if (hovered) map.setFeatureState({ source, id: hovered }, { hover: false });
+        if (id) map.setFeatureState({ source, id }, { hover: true });
       }
-    }, 50);
-  }, []);
-
-
-
-  useEffect(() => {
-    onReadyRef.current = onReady;
-    onTargetReadyRef.current = onTargetReady;
-  }, [onReady, onTargetReady]);
-
-  useEffect(() => {
-    if (size) {
-      setDimensions((prev) => (
-        prev.width === size && prev.height === size
-          ? prev
-          : { width: size, height: size }
-      ));
-      return;
-    }
-
-    const node = containerRef.current;
-    if (!node) {
-      return;
-    }
-
-    const updateDimensions = () => {
-      const rect = node.getBoundingClientRect();
-      const width = Math.round(rect.width);
-      const height = Math.round(rect.height);
-
-      setDimensions((prev) => (
-        prev.width === width && prev.height === height
-          ? prev
-          : { width, height }
-      ));
+      hovered = id;
+      canvas.style.cursor = id ? 'pointer' : '';
     };
-
-    updateDimensions();
-
-    const observer = new ResizeObserver(updateDimensions);
-    observer.observe(node);
-
-    return () => observer.disconnect();
-  }, [size]);
-
-  useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe) {
-      return;
-    }
-
-    const controls = globe.controls();
-    controls.enableDamping = true;
-    controls.dampingFactor = decorative ? 0.06 : 0.08;
-    controls.enablePan = false;
-    controls.autoRotate = decorative;
-    controls.autoRotateSpeed = decorative ? 0.35 : 0;
-    controls.minDistance = globe.getGlobeRadius() * 1.1;
-    controls.maxDistance = globe.getGlobeRadius() * 3.6;
-    controls.zoomSpeed = 0.85;
-    controls.rotateSpeed = decorative ? 0.55 : 0.95;
-  }, [decorative, globeModule, globeGeometry]);
-
-  const scheduleSettled = useCallback((token: number, duration: number) => {
-    if (settleTimerRef.current != null) {
-      window.clearTimeout(settleTimerRef.current);
-    }
-
-    latestFocusTokenRef.current = token;
-    settleTimerRef.current = window.setTimeout(() => {
-      afterPaint(() => {
-        if (!readyNotifiedRef.current) {
-          readyNotifiedRef.current = true;
-          onReadyRef.current?.();
-        }
-
-        if (!decorative && latestFocusTokenRef.current === token) {
-          onTargetReadyRef.current?.(token);
-        }
+    const onClick = (e: maplibregl.MapMouseEvent) => {
+      const touch = (e.originalEvent as PointerEvent).pointerType === 'touch' || matchMedia('(pointer: coarse)').matches;
+      latest.current.onLocateClick?.(countryAt(globe, e.point, touch));
+    };
+    const onMove = (e: maplibregl.MapMouseEvent) => {
+      const { point } = e;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const id = map.isMoving() ? null : countryAt(globe, point, false);
+        setHover(id && ATLAS[id] ? id : null);
       });
-    }, Math.max(0, duration) + SETTLE_PADDING_MS);
-  }, [decorative]);
+    };
+    const onLeave = () => { cancelAnimationFrame(frame); setHover(null); };
 
+    map.on('click', onClick);
+    const canHover = matchMedia('(hover: hover)').matches;
+    if (canHover) {
+      map.on('mousemove', onMove);
+      map.on('mouseout', onLeave);
+    }
+    return () => {
+      map.off('click', onClick);
+      map.off('mousemove', onMove);
+      map.off('mouseout', onLeave);
+      onLeave();
+    };
+  }, [globe, clickable]);
+
+  // ── Backdrop ──
   useEffect(() => {
-    const globe = globeRef.current;
-    if (!globe || !globeGeometry || !readyRef.current) {
-      return;
-    }
-
-    if (freezeFocus) {
-      // Leave the camera wherever the user put it, but the settle contract
-      // must still hold: every focusToken ends in onTargetReady(token).
-      scheduleSettled(focusToken, 0);
-      return;
-    }
-
-    const centroid = currentId ? globeGeometry.centroids[currentId] : null;
-    const duration = decorative ? DECORATIVE_TRANSITION_MS : FOCUS_TRANSITION_MS;
-
-    if (centroid) {
-      globe.pointOfView(
-        {
-          altitude: VIEWPOINTS.focus.altitude,
-          lat: Math.max(-85, Math.min(85, centroid.lat)),
-          lng: normalizeLng(centroid.lng),
-        },
-        duration,
-      );
-      scheduleSettled(focusToken, duration);
-      return;
-    }
-
-    const overviewDuration = readyNotifiedRef.current
-      ? (decorative ? DECORATIVE_TRANSITION_MS : OVERVIEW_TRANSITION_MS)
-      : 0;
-    globe.pointOfView(decorative ? VIEWPOINTS.decorative : VIEWPOINTS.overview, overviewDuration);
-    scheduleSettled(focusToken, overviewDuration);
-  }, [currentId, decorative, focusToken, freezeFocus, globeGeometry, scheduleSettled]);
-
-  const currentIdRef = useRef(currentId);
-  currentIdRef.current = currentId;
-
-  useEffect(() => {
-    if (!recenterToken) {
-      return;
-    }
-
-    const globe = globeRef.current;
-    if (!globe || !globeGeometry || !readyRef.current) {
-      return;
-    }
-
-    const activeId = currentIdRef.current;
-    const centroid = activeId ? globeGeometry.centroids[activeId] : null;
-    const duration = decorative ? DECORATIVE_TRANSITION_MS : OVERVIEW_TRANSITION_MS;
-
-    if (centroid) {
-      globe.pointOfView(
-        {
-          altitude: VIEWPOINTS.focus.altitude,
-          lat: Math.max(-85, Math.min(85, centroid.lat)),
-          lng: normalizeLng(centroid.lng),
-        },
-        duration,
-      );
-      return;
-    }
-
-    globe.pointOfView(decorative ? VIEWPOINTS.decorative : VIEWPOINTS.overview, duration);
-    // currentId is read from a ref on purpose: only a recenter request (not a
-    // target change) should move the camera.
-  }, [decorative, globeGeometry, recenterToken]);
-
-  // Only render the highlighted countries as extruded polygons. Drawing all
-  // ~195 default polygons (caps + side walls) every frame was the main FPS
-  // sink, and their fill is nearly invisible anyway — political definition now
-  // comes from the dedicated border-line layer instead.
-  const polygonsData = useMemo(() => {
-    if (!globeGeometry || decorative) {
-      return [];
-    }
-
-    return globeGeometry.features.filter((feature) => {
-      const alpha3 = feature.properties.alpha3;
-      return alpha3 === currentId || (colorMap[alpha3] ?? 'default') !== 'default';
+    if (!globe || !decorative) return;
+    const { map } = globe;
+    map.scrollZoom.disable();
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return () => { map.scrollZoom.enable(); };
+    let last = performance.now();
+    let previous = last;
+    let slowFrames = 0;
+    let frame = requestAnimationFrame(function turn(now) {
+      // Turning is only decoration: give up on devices that can't keep pace.
+      slowFrames = now - previous > SLOW_FRAME_MS ? slowFrames + 1 : Math.max(0, slowFrames - 1);
+      previous = now;
+      if (slowFrames > 5) return;
+      frame = requestAnimationFrame(turn); // paused by the browser in hidden tabs
+      if (now - last < TURN_FRAME_MS) return;
+      const step = Math.min(100, now - last) / 1000;
+      last = now;
+      if (map.isMoving()) return;
+      const { lng, lat } = map.getCenter();
+      map.jumpTo({ center: [lng - TURN_DEGREES_PER_SECOND * step, lat] });
     });
-  }, [colorMap, currentId, decorative, globeGeometry]);
+    return () => {
+      cancelAnimationFrame(frame);
+      map.scrollZoom.enable();
+    };
+  }, [globe, decorative]);
 
-  const boundaryPathsData = useMemo<PathDatum[]>(() => {
-    if (!globeGeometry || decorative) {
-      return [];
-    }
-
-    return globeGeometry.features.flatMap((feature) => {
-      const alpha3 = feature.properties.alpha3;
-      return getFeatureBoundaryPaths(feature).map((points, index) => ({
-        id: `${alpha3}:${index}`,
-        alpha3,
-        points,
-      }));
-    });
-  }, [decorative, globeGeometry]);
-
-  const featureById = useMemo(() => {
-    if (!globeGeometry) {
-      return new Map<string, GlobeGeometryData['features'][number]>();
-    }
-
-    return new Map(globeGeometry.features.map((feature) => [feature.properties.alpha3, feature]));
-  }, [globeGeometry]);
-
-  const ringsData = useMemo<RingDatum[]>(() => {
-    if (!currentId || !globeGeometry) {
-      return [];
-    }
-
-    const centroid = globeGeometry.centroids[currentId];
-    const feature = featureById.get(currentId);
-    if (!centroid || !feature) {
-      return [];
-    }
-
-    return [{
-      id: `${currentId}:${promptIndex}:${focusToken}`,
-      lat: centroid.lat,
-      lng: centroid.lng,
-      state: colorMap[currentId] ?? 'current',
-      overlayScale: getFeatureOverlayScale(feature),
-      small: geoArea(feature) < 0.0012,
-    }];
-  }, [colorMap, currentId, featureById, focusToken, globeGeometry, promptIndex]);
-
-  const pointsData = useMemo(() => ringsData.filter((ring) => ring.small), [ringsData]);
-
-  const GlobeRenderer = globeModule?.default;
-  const isRenderable = Boolean(GlobeRenderer && globeGeometry && globeMaterial && dimensions.width > 0 && dimensions.height > 0);
-
-  const onLocateClickRef = useRef(onLocateClick);
-  onLocateClickRef.current = onLocateClick;
-  const handleGlobeClick = useCallback(({ lat, lng }: { lat: number; lng: number }) => {
-    const handler = onLocateClickRef.current;
-    if (!handler || !globeGeometry) {
-      return;
-    }
-    handler(resolveCountryAt(globeGeometry, lat, lng));
-  }, [globeGeometry]);
-
-  const handleGlobeReady = () => {
-    readyRef.current = true;
-
-    const globe = globeRef.current;
-    if (!globe) {
-      return;
-    }
-
-    scheduleSharpen();
-    addGlobeOutline(globe);
-
-    if (freezeFocus) {
-      globe.pointOfView(decorative ? VIEWPOINTS.decorative : VIEWPOINTS.overview, 0);
-      scheduleSettled(focusToken, 0);
-      return;
-    }
-
-    if (currentId && globeGeometry?.centroids[currentId]) {
-      const centroid = globeGeometry.centroids[currentId];
-      globe.pointOfView({
-        altitude: VIEWPOINTS.focus.altitude,
-        lat: Math.max(-85, Math.min(85, centroid.lat)),
-        lng: normalizeLng(centroid.lng),
-      }, 0);
-      scheduleSettled(focusToken, 0);
-      return;
-    }
-
-    globe.pointOfView(decorative ? VIEWPOINTS.decorative : VIEWPOINTS.overview, 0);
-    scheduleSettled(focusToken, 0);
+  const inset = currentId && isTargetState(colorMap[currentId]) ? ATLAS[currentId]?.inset : undefined;
+  const zoomBy = (delta: number) => {
+    if (!globe) return;
+    ownsCamera.current = false;
+    globe.map.easeTo({ zoom: globe.map.getZoom() + delta, duration: 220 });
   };
 
   return (
-    <div
-      ref={containerRef}
-      style={{
-        width: size ? `${size}px` : '100%',
-        height: size ? `${size}px` : '100%',
-        position: 'relative',
-        cursor: onLocateClick ? 'pointer' : undefined,
-      }}
-    >
-      {isRenderable && GlobeRenderer ? (
-        <GlobeRenderer
-          ref={globeRef}
-          width={dimensions.width}
-          height={dimensions.height}
-          rendererConfig={{ alpha: true, antialias: true, powerPreference: 'high-performance' }}
-          backgroundColor="rgba(0,0,0,0)"
-          globeMaterial={globeMaterial ?? undefined}
-          showAtmosphere={false}
-          enablePointerInteraction={!decorative}
-          polygonsData={polygonsData}
-          polygonAltitude={(feature) => {
-            const alpha3 = (feature as { properties?: { alpha3?: string } }).properties?.alpha3 ?? '';
-            const state = colorMap[alpha3] ?? 'default';
-            return COLOR_STYLES[state].altitude;
-          }}
-          polygonCapColor={(feature) => {
-            const alpha3 = (feature as { properties?: { alpha3?: string } }).properties?.alpha3 ?? '';
-            const state = colorMap[alpha3] ?? 'default';
-            return COLOR_STYLES[state].cap;
-          }}
-          polygonSideColor={(feature) => {
-            const alpha3 = (feature as { properties?: { alpha3?: string } }).properties?.alpha3 ?? '';
-            const state = colorMap[alpha3] ?? 'default';
-            return COLOR_STYLES[state].side;
-          }}
-          polygonStrokeColor={(feature) => {
-            const alpha3 = (feature as { properties?: { alpha3?: string } }).properties?.alpha3 ?? '';
-            const state = colorMap[alpha3] ?? 'default';
-            return COLOR_STYLES[state].stroke;
-          }}
-          polygonCapCurvatureResolution={3}
-          polygonsTransitionDuration={120}
-          pathsData={boundaryPathsData}
-          pathPoints="points"
-          pathPointLat="lat"
-          pathPointLng="lng"
-          pathPointAlt={(path: object) => {
-            const alpha3 = (path as PathDatum).alpha3;
-            const state = colorMap[alpha3] ?? 'default';
-            return state === 'default' ? 0.001 : COLOR_STYLES[state].altitude + 0.0015;
-          }}
-          pathColor={(path: object) => {
-            const alpha3 = (path as PathDatum).alpha3;
-            const state = colorMap[alpha3] ?? 'default';
-            return state === 'default' ? 'rgba(31, 26, 46, 0.55)' : COLOR_STYLES[state].border;
-          }}
-          pathStroke={(path: object) => {
-            const alpha3 = (path as PathDatum).alpha3;
-            const state = colorMap[alpha3] ?? 'default';
-            return state === 'default' ? null : COLOR_STYLES[state].borderWidth;
-          }}
-          pathResolution={1}
-          pathTransitionDuration={0}
-          pointsData={pointsData}
-          pointLat="lat"
-          pointLng="lng"
-          pointColor={() => INK}
-          pointAltitude={0.012}
-          pointRadius={0.5}
-          pointResolution={12}
-          ringsData={ringsData}
-          ringLat="lat"
-          ringLng="lng"
-          ringColor={(ring: object) => {
-            const style = COLOR_STYLES[(ring as RingDatum).state];
-            return [style.ring, 'rgba(255,255,255,0.02)'];
-          }}
-          ringMaxRadius={(ring: object) => decorative ? 10 : 14 * (ring as RingDatum).overlayScale}
-          ringPropagationSpeed={() => decorative ? 1.8 : 2.4}
-          ringRepeatPeriod={() => decorative ? 1700 : 1300}
-          onGlobeClick={onLocateClick ? handleGlobeClick : undefined}
-          onGlobeReady={handleGlobeReady}
-        />
-      ) : (
-        <GlobeShell decorative={decorative} size={size} />
+    <div ref={hostRef} className="globe">
+      {failed && !globe && (
+        <p className="globe-message">
+          The globe can’t be drawn. Check your connection, turn on hardware acceleration in your
+          browser settings, then reload.
+        </p>
       )}
-
-      {!decorative && !isRenderable && (
-        <div
-          style={{
-            position: 'absolute',
-            left: '50%',
-            bottom: 24,
-            transform: 'translateX(-50%)',
-            color: 'var(--ink)',
-            fontFamily: 'var(--ff-u)',
-            fontWeight: 800,
-            fontSize: 11,
-            letterSpacing: '0.12em',
-            textTransform: 'uppercase',
-            pointerEvents: 'none',
-          }}
-        >
-          Preparing globe
+      {!decorative && (
+        <div className="globe-corner">
+          {inset && <Inset key={currentId} d={inset.d} km={inset.km} />}
+          <div className="globe-controls">
+            <button type="button" aria-label="Zoom in" onClick={() => zoomBy(1)}><Glyph d="M12 5v14M5 12h14" /></button>
+            <button type="button" aria-label="Zoom out" onClick={() => zoomBy(-1)}><Glyph d="M5 12h14" /></button>
+            <button type="button" aria-label="Recenter" onClick={() => globe && moveTo(globe, currentId, true)}>
+              <Glyph d="M12 3v4M12 17v4M3 12h4M17 12h4M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6" />
+            </button>
+          </div>
         </div>
       )}
     </div>
   );
 });
+
+function Glyph({ d }: { d: string }) {
+  return (
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+      <path d={d} />
+    </svg>
+  );
+}
+
+// The shape of a country that is tiny at map scale, with a scale bar so its real
+// size still registers.
+function Inset({ d, km }: { d: string; km: number }) {
+  const bar = useMemo(() => {
+    const steps = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500];
+    return [...steps].reverse().find((s) => s <= km * 0.45) ?? steps[0];
+  }, [km]);
+  return (
+    <figure className="inset">
+      <svg viewBox="-4 -4 108 108" role="img" aria-label="Enlarged outline of the highlighted country">
+        <path d={d} />
+      </svg>
+      <figcaption>
+        <span style={{ width: `${(bar / km) * 92}%` }} />
+        {bar < 1 ? `${bar * 1000} m` : `${bar} km`}
+      </figcaption>
+    </figure>
+  );
+}

@@ -8,9 +8,7 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules/react-globe.gl')) return 'react-globe'
-          if (id.includes('node_modules/three')) return 'three'
-          if (id.includes('node_modules/maplibre-gl') || id.includes('node_modules/react-map-gl')) return 'maplibre'
+          if (id.includes('node_modules/maplibre-gl')) return 'maplibre'
           if (id.includes('node_modules/@supabase')) return 'supabase'
         },
       },

@@ -4,6 +4,8 @@ import { feature } from 'topojson-client';
 import type { FeatureCollection, Geometry } from 'geojson';
 import type { CountryColorState } from '../../types';
 import { getDataset } from '../../lib/dataset';
+import { MAP, STATE_FILL } from '../../lib/mapTheme';
+import type { MapPadding } from '../ui/Stage';
 
 interface UsStatesMapProps {
   colorMap?: Record<string, CountryColorState>;
@@ -12,10 +14,9 @@ interface UsStatesMapProps {
   // Locate mode: clicks on a state resolve to its id. When set, states get a
   // hover highlight and a pointer cursor.
   onLocateClick?: (id: string) => void;
-  recenterToken?: number;
   onReady?: () => void;
   onTargetReady?: (token: number) => void;
-  promptIndex?: number;
+  padding?: MapPadding;
 }
 
 interface StateShape {
@@ -27,18 +28,6 @@ interface StateShape {
 
 const VIEW_W = 975;
 const VIEW_H = 610;
-const FOCUS_MS = 520;
-
-const FILL_STYLES: Record<CountryColorState, { fill: string; stroke: string; strokeWidth: number }> = {
-  default:  { fill: '#b9ec9a', stroke: '#1f1a2e', strokeWidth: 1 },
-  current:  { fill: '#ff8f8f', stroke: '#1f1a2e', strokeWidth: 2 },
-  correct:  { fill: '#7fe0a4', stroke: '#1f1a2e', strokeWidth: 1.4 },
-  skipped:  { fill: '#ffc37a', stroke: '#1f1a2e', strokeWidth: 1.4 },
-  wrong:    { fill: '#d9667c', stroke: '#1f1a2e', strokeWidth: 1.4 },
-  teaching: { fill: '#85b4ff', stroke: '#1f1a2e', strokeWidth: 2 },
-  // Unused for US states (no border dataset), but required by the color union.
-  neighbor: { fill: '#cdb4ff', stroke: '#1f1a2e', strokeWidth: 1.2 },
-};
 
 let topologyPromise: Promise<StateShape[]> | null = null;
 
@@ -80,9 +69,9 @@ export const UsStatesMap = memo(function UsStatesMap({
   currentId = null,
   focusToken = 0,
   onLocateClick,
-  recenterToken = 0,
   onReady,
   onTargetReady,
+  padding,
 }: UsStatesMapProps) {
   const [shapes, setShapes] = useState<StateShape[] | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -117,82 +106,77 @@ export const UsStatesMap = memo(function UsStatesMap({
   // Compute the SVG group transform that zooms toward the active state.
   const transform = useMemo(() => {
     const current = currentId ? shapeById.get(currentId) : null;
-    if (!current) return 'translate(0 0) scale(1)';
+    if (!current) return 'translate(0px, 0px) scale(1)';
     const [[x0, y0], [x1, y1]] = current.bounds;
     const dx = Math.max(x1 - x0, 1);
     const dy = Math.max(y1 - y0, 1);
     const cx = (x0 + x1) / 2;
     const cy = (y0 + y1) / 2;
-    // Make the focused state fill ~45% of the viewport, clamped so tiny states
-    // (RI) don't zoom absurdly and huge ones (AK/TX) still get a slight push-in.
-    const scale = Math.max(1, Math.min(7, 0.45 / Math.max(dx / VIEW_W, dy / VIEW_H)));
-    const tx = VIEW_W / 2 - scale * cx;
-    const ty = VIEW_H / 2 - scale * cy;
-    return `translate(${tx} ${ty}) scale(${scale})`;
-  }, [currentId, shapeById, recenterToken]);
+    // Fill about a quarter of the view so the neighbours stay recognisable, and
+    // never pan past the edge of the country into empty sea.
+    const scale = Math.max(1, Math.min(7, 0.28 / Math.max(dx / VIEW_W, dy / VIEW_H)));
+    const tx = Math.min(0, Math.max(VIEW_W * (1 - scale), VIEW_W / 2 - scale * cx));
+    const ty = Math.min(0, Math.max(VIEW_H * (1 - scale), VIEW_H / 2 - scale * cy));
+    return `translate(${tx}px, ${ty}px) scale(${scale})`;
+  }, [currentId, shapeById]);
 
-  // Notify GameView once the focus animation settles (mirrors GlobeMap).
+  // Answering opens as soon as the highlight shows (mirrors GlobeMap).
   useEffect(() => {
     if (!shapes) return;
     if (settleTimerRef.current != null) window.clearTimeout(settleTimerRef.current);
 
     const token = focusToken;
-    const duration = readyNotifiedRef.current ? FOCUS_MS : 0;
     settleTimerRef.current = window.setTimeout(() => {
       if (!readyNotifiedRef.current) {
         readyNotifiedRef.current = true;
         onReadyRef.current?.();
       }
       onTargetReadyRef.current?.(token);
-    }, duration);
+    }, 0);
   }, [focusToken, shapes, currentId]);
 
+  // Paint the active state last so its outline isn't clipped by neighbours.
+  const ordered = useMemo(() => {
+    if (!shapes) return null;
+    const active = shapes.filter((s) => colorMap[s.id] === 'current' || colorMap[s.id] === 'teaching');
+    return [...shapes.filter((s) => !active.includes(s)), ...active];
+  }, [shapes, colorMap]);
+
   return (
-    <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-      {shapes ? (
-        <svg
-          viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-          preserveAspectRatio="xMidYMid meet"
-          style={{ width: '100%', height: '100%', maxWidth: '100%', maxHeight: '100%' }}
-        >
-          <g style={{ transition: 'transform 0.5s cubic-bezier(0.22, 0.61, 0.36, 1)' }} transform={transform}>
-            {shapes.map((s) => {
+    <div
+      className="absolute inset-0"
+      style={{
+        background: MAP.sea,
+        padding: padding && `${padding.top}px ${padding.right}px ${padding.bottom}px ${padding.left}px`,
+      }}
+    >
+      {ordered ? (
+        <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} className="h-full w-full overflow-visible" role="img" aria-label="Map of the United States">
+          <g style={{ transition: 'transform 0.5s cubic-bezier(0.22, 0.61, 0.36, 1)', transform }}>
+            {ordered.map((s) => {
               const state = colorMap[s.id] ?? 'default';
-              const style = FILL_STYLES[state];
-              const isHovered = Boolean(onLocateClick) && hoveredId === s.id && state === 'default';
+              const active = state === 'current' || state === 'teaching';
+              const hovered = Boolean(onLocateClick) && hoveredId === s.id && state === 'default';
               return (
                 <path
                   key={s.id}
                   d={s.d}
-                  fill={isHovered ? '#fff0a6' : style.fill}
-                  stroke={style.stroke}
-                  strokeWidth={style.strokeWidth}
+                  fill={hovered ? MAP.hover : STATE_FILL[state]}
+                  stroke={active ? MAP.targetEdge : MAP.border}
+                  strokeWidth={active ? 2.5 : 1.2}
                   strokeLinejoin="round"
                   vectorEffect="non-scaling-stroke"
                   onClick={onLocateClick ? () => onLocateClick(s.id) : undefined}
                   onMouseEnter={onLocateClick ? () => setHoveredId(s.id) : undefined}
                   onMouseLeave={onLocateClick ? () => setHoveredId((prev) => (prev === s.id ? null : prev)) : undefined}
-                  style={{
-                    transition: 'fill 0.2s ease',
-                    cursor: onLocateClick ? 'pointer' : undefined,
-                  }}
+                  style={{ cursor: onLocateClick ? 'pointer' : undefined }}
                 />
               );
             })}
           </g>
         </svg>
       ) : (
-        <div
-          style={{
-            color: 'var(--ink)', fontWeight: 800,
-            fontFamily: 'var(--ff-u)',
-            fontSize: 11,
-            letterSpacing: '0.12em',
-            textTransform: 'uppercase',
-          }}
-        >
-          Preparing map
-        </div>
+        <div className="flex h-full items-center justify-center gap-3"><span className="spinner" /> Getting the map ready</div>
       )}
     </div>
   );

@@ -24,14 +24,6 @@ export interface CountryStats {
 const stats = statsData as Record<string, CountryStats>;
 const funFacts: Record<string, string[]> = { ...africa, ...americas, ...asia, ...europe, ...oceania };
 
-// Terracotta accent shared by the Facts mode and the sprinkled "Did you know?" cards.
-export const FACTS_ACCENT = {
-  line: '#1f1a2e',
-  text: '#1f1a2e',
-  tint: '#d6f0fd',
-  glow: 'rgba(31,26,46,0.2)',
-};
-
 export function getStats(id: string): CountryStats | undefined {
   return stats[id];
 }

@@ -21,27 +21,20 @@ export function UserMenu({ user, onSignOut }: UserMenuProps) {
   const initials = user.email?.slice(0, 2).toUpperCase() ?? '??';
 
   return (
-    <div ref={ref} className="relative">
+    <div ref={ref} className="relative ml-1">
       <button
-        onClick={() => setOpen(o => !o)}
-        className="pop-btn w-10 h-10 !rounded-full !bg-[var(--grape)] !text-[var(--ink)] text-sm flex items-center justify-center !border-b-[4px]"
-        title={user.email}
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="btn btn-primary btn-icon !rounded-full"
+        aria-label={`Account menu for ${user.email}`}
+        aria-expanded={open}
       >
         {initials}
       </button>
-
       {open && (
-        <div className="pop-card absolute right-0 top-12 py-2 min-w-48 z-50">
-          <div className="px-4 py-2 border-b-2 border-[var(--ink)] mb-1">
-            <p className="text-xs text-[var(--t3)] font-dm font-bold">Signed in as</p>
-            <p className="text-sm text-[var(--ink)] font-dm font-bold truncate">{user.email}</p>
-          </div>
-          <button
-            onClick={() => { setOpen(false); onSignOut(); }}
-            className="w-full text-left px-4 py-2 text-sm font-dm font-bold text-[var(--ink)] hover:bg-[var(--sun-soft)] transition-colors cursor-pointer"
-          >
-            Sign out
-          </button>
+        <div className="panel absolute right-0 top-13 z-50 min-w-52 p-3">
+          <p className="truncate px-2 pb-2 muted">{user.email}</p>
+          <button type="button" className="btn w-full" onClick={() => { setOpen(false); onSignOut(); }}>Sign out</button>
         </div>
       )}
     </div>

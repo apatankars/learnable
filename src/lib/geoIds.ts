@@ -1,3 +1,4 @@
+// Read by scripts/build-atlas.mjs.
 // Topojson world-atlas numeric IDs → ISO alpha-3
 // Source: ISO 3166-1 numeric to alpha-3 mapping
 export const numericToAlpha3: Record<string, string> = {
@@ -43,9 +44,3 @@ export const numericToAlpha3: Record<string, string> = {
   // Kosovo (not in ISO, some datasets use 383)
   "383": "XKX"
 };
-
-export function numericToId(numeric: string | number): string | undefined {
-  // Topojson uses zero-padded strings ("076"), our keys use plain numbers ("76")
-  const key = String(numeric).replace(/^0+/, '') || '0';
-  return numericToAlpha3[key];
-}

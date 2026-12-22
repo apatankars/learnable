@@ -1,183 +1,87 @@
-import { useEffect, useMemo, useState, useCallback } from 'react';
-import { geoEqualEarth, geoPath, geoGraticule10 } from 'd3-geo';
-import { feature, mesh } from 'topojson-client';
-import type { Topology, GeometryCollection } from 'topojson-specification';
-import { numericToId } from '../../lib/geoIds';
-import type { CountryEntry } from '../../types';
+import { useEffect, useState } from 'react';
 import countriesData from '../../data/countries.json';
+import { MAP } from '../../lib/mapTheme';
+import type { CountryEntry } from '../../types';
 
-const countries = countriesData as CountryEntry[];
-const countryMap = new Map(countries.map(c => [c.id, c]));
-const GEO_URL = '/countries-50m.json';
+const countryById = new Map((countriesData as CountryEntry[]).map((c) => [c.id, c]));
 
-// SVG canvas — Equal Earth has a ~2.05:1 aspect ratio
-const VB_W = 1000;
-const VB_H = 488;
-
-interface RenderedCountry {
-  id: string;
-  alpha3: string;
-  d: string;
-}
-
-interface MapData {
-  countries: RenderedCountry[];
-  borders: string;
+// Pre-projected by scripts/build-atlas.mjs.
+interface FlatMap {
   sphere: string;
-  graticule: string;
+  borders: string;
+  countries: { id: string; d: string; dot?: [number, number] }[];
 }
 
-interface ProgressMapProps {
-  masteryMap: Record<string, number>;
+const LEGEND = [
+  { label: 'Not tried', color: MAP.land },
+  { label: 'Needs work', color: '#c96a3f' },
+  { label: 'Getting there', color: '#e2a33a' },
+  { label: 'Known', color: '#5fae7b' },
+];
+
+function fillFor(mastery: number | undefined): string {
+  if (mastery === undefined) return LEGEND[0].color;
+  return LEGEND[mastery >= 0.6 ? 3 : mastery >= 0.3 ? 2 : 1].color;
 }
 
-interface TooltipState {
-  country: CountryEntry;
-  mastery: number | null;
-  x: number;
-  y: number;
-}
+export function ProgressMap({ masteryMap }: { masteryMap: Record<string, number> }) {
+  const [map, setMap] = useState<FlatMap | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [hovered, setHovered] = useState<string | null>(null);
 
-// Mastery → fill colour. Mirrors the ramp used across the dashboard.
-function masteryFill(m: number | undefined): string {
-  if (m === undefined) return '#ffeed6';        // not studied
-  if (m >= 0.85) return '#2fcf6b';
-  if (m >= 0.7) return '#7ed957';
-  if (m >= 0.55) return '#c9e84a';
-  if (m >= 0.4) return '#ffd23f';
-  if (m >= 0.2) return '#ff9a1f';
-  return '#ff5a5f';
-}
-
-export function ProgressMap({ masteryMap }: ProgressMapProps) {
-  const [tooltip, setTooltip] = useState<TooltipState | null>(null);
-  const [mapData, setMapData] = useState<MapData | null>(null);
-
-  // Load TopoJSON once, project to SVG paths with d3-geo.
   useEffect(() => {
-    let cancelled = false;
-    fetch(GEO_URL)
-      .then(r => r.json())
-      .then((topo: Topology) => {
-        if (cancelled) return;
-        const fc = feature(
-          topo,
-          topo.objects.countries as GeometryCollection,
-        ) as unknown as GeoJSON.FeatureCollection;
-
-        const projection = geoEqualEarth().fitExtent(
-          [[8, 8], [VB_W - 8, VB_H - 8]],
-          { type: 'Sphere' },
-        );
-        const path = geoPath(projection);
-
-        const rendered: RenderedCountry[] = [];
-        for (const f of fc.features) {
-          const numericId = (f as { id?: string | number }).id;
-          const alpha3 = numericToId(String(numericId ?? '')) ?? '';
-          const d = path(f);
-          if (!d) continue;
-          rendered.push({ id: String(numericId ?? alpha3), alpha3, d });
-        }
-
-        setMapData({
-          countries: rendered,
-          borders: path(mesh(topo, topo.objects.countries as GeometryCollection, (a, b) => a !== b)) ?? '',
-          sphere: path({ type: 'Sphere' }) ?? '',
-          graticule: path(geoGraticule10()) ?? '',
-        });
-      });
-    return () => { cancelled = true; };
+    let live = true;
+    fetch('/atlas/flat.json')
+      .then((r) => r.json())
+      .then((data: FlatMap) => { if (live) setMap(data); })
+      .catch(() => { if (live) setFailed(true); });
+    return () => { live = false; };
   }, []);
 
-  const handleEnter = useCallback((alpha3: string, e: React.MouseEvent) => {
-    const country = alpha3 ? countryMap.get(alpha3) : undefined;
-    if (!country) {
-      setTooltip(null);
-      return;
-    }
-    const raw = masteryMap[alpha3];
-    const mastery = typeof raw === 'number' && raw >= 0 ? raw : null;
-    setTooltip({ country, mastery, x: e.clientX, y: e.clientY });
-  }, [masteryMap]);
-
-  const handleMove = useCallback((e: React.MouseEvent) => {
-    setTooltip(prev => (prev ? { ...prev, x: e.clientX, y: e.clientY } : prev));
-  }, []);
-
-  const handleLeave = useCallback(() => setTooltip(null), []);
-
-  const paths = useMemo(() => {
-    if (!mapData) return null;
-    return mapData.countries.map(c => (
-      <path
-        key={c.id}
-        d={c.d}
-        fill={masteryFill(c.alpha3 ? masteryMap[c.alpha3] : undefined)}
-        fillOpacity={c.alpha3 && masteryMap[c.alpha3] !== undefined ? 0.92 : 0.7}
-        stroke="none"
-        style={{ cursor: countryMap.has(c.alpha3) ? 'pointer' : 'default', transition: 'fill 0.4s ease' }}
-        onMouseEnter={(e) => handleEnter(c.alpha3, e)}
-        onMouseMove={handleMove}
-        onMouseLeave={handleLeave}
-      />
-    ));
-  }, [mapData, masteryMap, handleEnter, handleMove, handleLeave]);
+  const country = hovered ? countryById.get(hovered) : undefined;
+  const mastery = hovered ? masteryMap[hovered] : undefined;
+  const select = (id: string) => ({
+    onMouseEnter: () => setHovered(id),
+    onMouseLeave: () => setHovered(null),
+    onClick: () => setHovered(id),
+  });
 
   return (
-    <div className="w-full h-full relative" style={{ background: '#5cc3f5' }}>
-      {mapData ? (
-        <svg
-          viewBox={`0 0 ${VB_W} ${VB_H}`}
-          preserveAspectRatio="xMidYMid meet"
-          style={{ width: '100%', height: '100%', display: 'block' }}
-        >
-          {/* Ocean sphere */}
-          <path d={mapData.sphere} fill="#c8dff0" stroke="#1f1a2e" strokeWidth={1.4} />
-          {/* Graticule */}
-          <path d={mapData.graticule} fill="none" stroke="#ffffff" strokeWidth={0.3} opacity={0.0} />
-          {/* Country fills */}
-          {paths}
-          {/* Crisp internal borders, drawn once on top */}
-          <path d={mapData.borders} fill="none" stroke="#1f1a2e" strokeWidth={0.6} strokeOpacity={0.85} pointerEvents="none" />
+    <figure>
+      {map ? (
+        <svg viewBox="0 0 1000 488" className="block w-full" role="img" aria-label="World map coloured by how well you know each country">
+          <path d={map.sphere} fill={MAP.sea} />
+          {map.countries.map((c) => (
+            <path key={c.id} d={c.d} fill={fillFor(masteryMap[c.id])} stroke={MAP.coast} strokeWidth={hovered === c.id ? 1.6 : 0.3} {...select(c.id)} />
+          ))}
+          <path d={map.borders} fill="none" stroke={MAP.border} strokeWidth={0.5} pointerEvents="none" />
+          {map.countries.map((c) => c.dot && (
+            <circle
+              key={c.id}
+              cx={c.dot[0]}
+              cy={c.dot[1]}
+              r={hovered === c.id ? 5.5 : 3.6}
+              fill={masteryMap[c.id] === undefined ? '#fff' : fillFor(masteryMap[c.id])}
+              stroke={MAP.ink}
+              strokeWidth={1}
+              {...select(c.id)}
+            />
+          ))}
         </svg>
       ) : (
-        <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--t3)', fontFamily: 'var(--ff-u)', fontSize: 13 }}>
-          Loading map…
-        </div>
+        <p className="grid aspect-[1000/488] place-items-center muted">
+          {failed ? 'The map didn’t load. Reload the page to try again.' : 'Loading the map'}
+        </p>
       )}
-
-      {/* Tooltip */}
-      {tooltip && (
-        <div
-          className="fixed pointer-events-none z-50 bg-white/95 border border-bark-200 shadow-lg rounded-xl p-3 text-sm"
-          style={{ left: tooltip.x + 16, top: tooltip.y + 16 }}
-        >
-          <div className="font-dm font-bold text-bark-800">{tooltip.country.name}</div>
-          <div className="text-xs text-bark-500 mb-2">
-            {tooltip.country.capital} · {tooltip.country.region}
-          </div>
-          {tooltip.mastery !== null ? (
-            <div className="flex items-center gap-2">
-              <div className="text-xs font-dm font-medium text-bark-700">Mastery:</div>
-              <div className="w-24 bg-bark-100 rounded-full h-2 overflow-hidden flex-1">
-                <div
-                  className="h-full rounded-full transition-all"
-                  style={{
-                    width: `${Math.round(tooltip.mastery * 100)}%`,
-                    backgroundColor: masteryFill(tooltip.mastery),
-                  }}
-                />
-              </div>
-              <div className="text-xs text-bark-600 font-medium">
-                {Math.round(tooltip.mastery * 100)}%
-              </div>
-            </div>
-          ) : (
-            <div className="text-xs text-bark-400 italic">Not studied yet</div>
-          )}
-        </div>
-      )}
-    </div>
+      <figcaption className="flex min-h-12 flex-wrap items-center gap-x-5 gap-y-1 px-4 py-2 text-base">
+        {country ? (
+          <span><strong>{country.name}</strong> {mastery === undefined ? 'not tried yet' : `${Math.round(mastery * 100)}% known`}</span>
+        ) : LEGEND.map(({ label, color }) => (
+          <span key={label} className="inline-flex items-center gap-2">
+            <i className="h-3.5 w-3.5 rounded-full" style={{ background: color, border: `1px solid ${MAP.coast}` }} />{label}
+          </span>
+        ))}
+      </figcaption>
+    </figure>
   );
 }
