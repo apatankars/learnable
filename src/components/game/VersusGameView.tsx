@@ -1,7 +1,7 @@
-import { PopBackdrop } from '../ui/PopBackdrop';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { GlobeMap as OrbisGlobe } from './GlobeMap';
-import { ResultFlash } from './ResultFlash';
+import { Bar, Stage } from '../ui/Stage';
+import { Icon } from '../ui/Icon';
 import type {
   CountryEntry,
   GamePrompt,
@@ -41,7 +41,6 @@ interface VersusGameViewProps {
 }
 
 type InputState = 'idle' | 'correct' | 'fuzzy' | 'wrong';
-type FlashTrigger = { points?: number; type: 'correct' | 'wrong' | 'fuzzy' | 'skip'; label?: string } | null;
 
 const FEEDBACK_DELAY_MS = 90;
 const SKIP_DELAY_MS = 420;
@@ -105,21 +104,18 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
   const [currentPrompt, setCurrentPrompt] = useState<GamePrompt | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<GamePrompt | null>(null);
   const [inputState, setInputState] = useState<InputState>('idle');
-  const [flash, setFlash] = useState<FlashTrigger>(null);
+  const [lastResult, setLastResult] = useState<string | null>(null);
   const [wrongAnswer, setWrongAnswer] = useState('');
   const [showWrongFeedback, setShowWrongFeedback] = useState(false);
   const [promptIndex, setPromptIndex] = useState(0);
   const [focusToken, setFocusToken] = useState(0);
-  const [globeBooted, setGlobeBooted] = useState(false);
   const [isPromptRendering, setIsPromptRendering] = useState(true);
-  const [recenterToken, setRecenterToken] = useState(0);
   const [heldPowerups, setHeldPowerups] = useState<VersusPowerup[]>([]);
   const [activeEffect, setActiveEffect] = useState<VersusActiveEffect | null>(null);
   const [powerupCooldownUntil, setPowerupCooldownUntil] = useState(0);
   const [cooldownNow, setCooldownNow] = useState(0);
   const [rewardState, setRewardState] = useState<VersusStreakRewardState>('none');
   const [effectBanner, setEffectBanner] = useState<string | null>(null);
-  const [showStandings, setShowStandings] = useState(true);
   const inputRef = useRef<HTMLInputElement>(null);
   const recordedResultRef = useRef(false);
   const timerStartedRef = useRef(false);
@@ -180,7 +176,6 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     setIsPromptRendering(Boolean(nextPrompt));
 
     if (inputRef.current) {
-      inputRef.current.blur();
       inputRef.current.value = '';
     }
 
@@ -198,7 +193,7 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     useTimer(settings.timeLimitSeconds, settings.noTimeLimit, handleTimerExpire);
 
   const commitRenderedPrompt = useCallback((token: number) => {
-    if (token !== focusTokenRef.current) return;
+    if (token !== focusTokenRef.current || !pendingPromptRef.current) return;
 
     const nextPrompt = pendingPromptRef.current;
     setPendingPrompt(null);
@@ -211,10 +206,6 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
       startTimer();
     }
   }, [session.phase, settings.noTimeLimit, startTimer]);
-
-  const handleGlobeReady = useCallback(() => {
-    setGlobeBooted(true);
-  }, []);
 
   useEffect(() => {
     return () => {
@@ -358,9 +349,7 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
   const fogActive = activeEffect?.type === 'fog';
   const isCapitalPrompt = currentPrompt?.promptType === 'capital';
   const isPlaying = session.phase === 'playing';
-  const showFeedbackOk = (inputState === 'correct' || inputState === 'fuzzy') && !!currentCountry;
-  const showFeedbackMiss = inputState === 'wrong' && !!wrongAnswer;
-  const promptLocked = isPromptRendering || !currentPrompt;
+  const isRight = inputState === 'correct' || inputState === 'fuzzy';
 
   const grantEarnedPowerup = useCallback((nextRewardState: VersusStreakRewardState) => {
     setRewardState(nextRewardState);
@@ -381,11 +370,6 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     }
   }, [activeEffect, expireCurrentEffect]);
 
-  function triggerFlash(f: FlashTrigger) {
-    setFlash(null);
-    requestAnimationFrame(() => setFlash(f));
-  }
-
   const moveToNextPrompt = useCallback((nextPrompt: GamePrompt | null) => {
     queuePromptForRender(nextPrompt ?? null);
     setPromptIndex(i => i + 1);
@@ -393,6 +377,7 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
 
   const handleSubmit = useCallback(() => {
     if (!currentPrompt || session.phase !== 'playing' || freezeActive) return;
+    if (isPromptRendering || showWrongFeedback || inputState !== 'idle') return;
     const trimmed = inputRef.current?.value.trim() ?? '';
     if (!trimmed) return;
 
@@ -412,9 +397,9 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
       }
 
       setInputState('wrong');
-      setWrongAnswer(result.correctAnswer);
+      setLastResult(null);
+      setWrongAnswer(`It’s ${result.correctAnswer}.`);
       setShowWrongFeedback(true);
-      triggerFlash({ type: 'wrong' });
       window.setTimeout(() => {
         setShowWrongFeedback(false);
         setInputState('idle');
@@ -435,7 +420,7 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     }
 
     setInputState(result.tier === 'fuzzy' ? 'fuzzy' : 'correct');
-    triggerFlash({ type: result.tier === 'fuzzy' ? 'fuzzy' : 'correct', points: result.points });
+    setLastResult(`${getAnswerText(currentPrompt)} +${result.points ?? 0}`);
     window.setTimeout(() => {
       setInputState('idle');
       moveToNextPrompt(result.nextPrompt ?? null);
@@ -453,10 +438,13 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     submitAnswer,
     syncSelfPowerupState,
     freezeActive,
+    isPromptRendering,
+    showWrongFeedback,
+    inputState,
   ]);
 
   const handleSkip = useCallback(() => {
-    if (!currentPrompt || session.phase !== 'playing') return;
+    if (!currentPrompt || session.phase !== 'playing' || showWrongFeedback) return;
     const preserveStreak = streakShieldReady;
     const result = submitSkip(currentPrompt, preserveStreak);
     if (!result) return;
@@ -471,9 +459,9 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
       consumeActiveEffectIfNeeded('scout');
     }
 
-    setWrongAnswer(result.correctAnswer);
+    setLastResult(null);
+      setWrongAnswer(`It’s ${result.correctAnswer}.`);
     setShowWrongFeedback(true);
-    triggerFlash({ type: 'skip' });
     window.setTimeout(() => {
       setShowWrongFeedback(false);
       moveToNextPrompt(result.nextPrompt ?? null);
@@ -484,6 +472,7 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     moveToNextPrompt,
     scoutAppliesToCurrentPrompt,
     session.phase,
+    showWrongFeedback,
     streakShieldReady,
     submitSkip,
     syncSelfPowerupState,
@@ -676,544 +665,140 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     }
   }, [didUserWin, isMatchFinished, otherPlayers.length, recordVersusResult]);
 
+  const question = !currentPrompt || !currentCountry ? ''
+    : isCapitalPrompt ? `What is the capital of ${currentCountry.name}?` : 'Which country is this?';
+
+  const standings = (
+    <ol className="flex flex-col gap-1">
+      {leaderboardPlayers.map((player) => (
+        <li
+          key={player.userId}
+          className="flex items-center gap-2.5 rounded-lg px-2.5 py-1.5"
+          style={{ background: player.userId === user.id ? 'var(--water)' : undefined }}
+        >
+          <span className="text-xl">{player.emoji}</span>
+          <span className="min-w-0 flex-1 truncate font-medium">{player.userId === user.id ? 'You' : player.username}</span>
+          {player.streak > 1 && <span className="text-[15px] muted">{player.streak} in a row</span>}
+          <strong className="text-xl lining-nums tabular-nums">{player.score}</strong>
+        </li>
+      ))}
+    </ol>
+  );
+
   return (
-    <div className="responsive-split-shell gameplay-shell">
-      <div className="responsive-side-panel" style={{
-        flex: '0 0 38%', minWidth: 320, maxWidth: 480,
-        display: 'flex', flexDirection: 'column',
-        borderRight: '3px solid var(--ink)',
-        background: 'var(--s1)',
-        position: 'relative', overflow: 'hidden',
-      }}>
-        <div className="game-top-bar" style={{
-          alignItems: 'center', gap: 12,
-          padding: '15px 20px',
-          borderBottom: '2px solid var(--border)',
-          background: 'var(--bg)',
-          flexShrink: 0,
-        }}>
-          <button
-            onClick={onBackToMenu}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 5,
-              fontSize: 12, color: 'var(--t3)', letterSpacing: '0.05em',
-              padding: '4px 8px', borderRadius: 10, border: 'none', background: 'none',
-              cursor: 'pointer', transition: 'color 0.14s', fontFamily: 'var(--ff-u)',
-            }}
-          >
-            <svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6">
-              <path d="M11,4 L6,9 L11,14"/>
-            </svg>
-            Leave
-          </button>
-
-          <div style={{
-            flex: 1, textAlign: 'center',
-            fontFamily: 'var(--ff-d)', fontSize: 15, fontWeight: 700,
-            letterSpacing: '0.09em', color: 'var(--t2)',
-            minWidth: 120,
-          }}>
-            VERSUS
-          </div>
-
-          {!settings.noTimeLimit && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0, marginLeft: 10 }}>
-              <span style={{
-                fontFamily: 'var(--ff-d)', fontWeight: 700, fontSize: 15,
-                color: timeRemaining <= 10 ? 'var(--miss)' : 'var(--t2)',
-              }}>
-                {Math.floor(timeRemaining / 60)}:{String(timeRemaining % 60).padStart(2, '0')}
+    <>
+      <Stage
+        layout="dock"
+        mapStyle={{ filter: fogActive && !isCapitalPrompt ? 'blur(5px)' : undefined }}
+        map={(padding) => (
+          <OrbisGlobe
+            colorMap={colorMap}
+            currentId={pendingPrompt?.countryId ?? currentPrompt?.countryId ?? null}
+            focusToken={focusToken}
+            onTargetReady={commitRenderedPrompt}
+            padding={padding}
+          />
+        )}
+        bar={(
+          <Bar title="Versus" onBack={onBackToMenu} backLabel="Leave">
+            {session.streak > 1 && <span className="bar-stat"><strong>{session.streak}</strong> in a row</span>}
+            <span className="bar-stat"><strong>{session.score.toLocaleString()}</strong> pts</span>
+            {!settings.noTimeLimit && (
+              <span className={`bar-stat ${timeRemaining <= 10 ? 'is-low' : ''}`} role="timer">
+                <strong>{Math.floor(timeRemaining / 60)}:{String(timeRemaining % 60).padStart(2, '0')}</strong>
               </span>
-            </div>
-          )}
-        </div>
+            )}
+          </Bar>
+        )}
+        aside={standings}
+      >
+        {effectBanner && <p className="note mb-3" role="status">{effectBanner}</p>}
 
-        <div className="game-progress-strip" style={{
-          alignItems: 'stretch', justifyContent: 'space-between',
-          padding: '12px 20px', borderBottom: '2px solid var(--border)',
-          background: 'var(--coral-soft)', flexShrink: 0,
-          flexDirection: 'column', gap: 10,
-        }}>
-          <div style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-          }}>
-            <button
-              onClick={() => setShowStandings(value => !value)}
-              style={{
-                display: 'flex', alignItems: 'center', gap: 8,
-                border: 'none', background: 'none', padding: 0,
-                cursor: 'pointer', color: 'inherit',
-              }}
-            >
-              <span style={{ fontSize: 16 }}>⚔️</span>
-              <span style={{ fontSize: 13, color: 'var(--t2)', fontFamily: 'var(--ff-u)' }}>
-                Live standings
-              </span>
-              <span style={{ fontSize: 11, color: 'var(--t3)', letterSpacing: '0.08em' }}>
-                {showStandings ? 'Hide' : 'Show'}
-              </span>
-            </button>
-            <span style={{ fontSize: 10, color: 'var(--t3)', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-              {leaderboardPlayers.length} players
-            </span>
-          </div>
-
-          {showStandings && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {leaderboardPlayers.map((player, index) => {
-              const isSelf = player.userId === user.id;
-              const isLeader = player.score === topScore && topScore > 0;
-
-              return (
-                <div
-                  key={player.userId}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '8px 10px',
-                    borderRadius: 10,
-                    border: isSelf ? '2px solid var(--ink)' : '2px solid var(--border)',
-                    background: isSelf ? 'var(--sun-soft)' : 'var(--bg)',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                    <span style={{ fontSize: 11, color: 'var(--t3)', width: 18 }}>
-                      #{index + 1}
-                    </span>
-                    <span style={{ fontSize: 18 }}>{player.emoji}</span>
-                    <span style={{ fontSize: 13, color: 'var(--t2)', fontFamily: 'var(--ff-u)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                      {player.username}{isSelf ? ' (You)' : ''}
-                    </span>
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 3, flexShrink: 0, minWidth: 88 }}>
-                    <div style={{ fontSize: 11, color: 'var(--t2)', letterSpacing: '0.04em', lineHeight: 1 }}>
-                      x{player.streak}
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'flex-end', gap: 4, lineHeight: 1 }}>
-                      <span style={{
-                        fontFamily: 'var(--ff-d)', fontSize: 18, fontWeight: 700,
-                        color: isLeader ? 'var(--coral)' : 'var(--ink)',
-                        lineHeight: 1,
-                      }}>{player.score}</span>
-                      <span style={{ fontSize: 10, color: 'var(--t3)', letterSpacing: '0.06em', lineHeight: 1 }}>pts</span>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-            </div>
-          )}
-        </div>
-
-        <div className="responsive-panel-body" style={{
-          flex: 1, overflowY: 'auto', overflowX: 'hidden',
-          padding: '28px 28px 20px',
-          display: 'flex', flexDirection: 'column',
-        }}>
-          {effectBanner && (
-            <div style={{
-              padding: '10px 12px',
-              marginBottom: 14,
-              borderRadius: 10,
-              border: '2px solid var(--ink)',
-              background: 'var(--coral-soft)',
-              color: 'var(--t2)',
-              fontSize: 12,
-              fontFamily: 'var(--ff-u)',
-            }}>
-              {effectBanner}
-            </div>
-          )}
-
-          {isMatchFinished ? null
-          : session.phase === 'idle' ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--t3)', fontSize: 12, letterSpacing: '0.08em', marginTop: 36 }}>
-              <div className="animate-spin" style={{ width: 18, height: 18, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)' }} />
-              <span>Waiting…</span>
-            </div>
-          ) : isWaitingForOpponent ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--t3)', fontSize: 12, letterSpacing: '0.08em', marginTop: 36 }}>
-              <div className="animate-spin" style={{ width: 18, height: 18, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)' }} />
-              <span>Waiting for opponent to finish…</span>
-            </div>
-          ) : !currentPrompt && isPromptRendering ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--t3)', fontSize: 12, letterSpacing: '0.08em', marginTop: 36 }}>
-              <div className="animate-spin" style={{ width: 18, height: 18, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)' }} />
-              <span>{globeBooted ? 'Rendering target…' : 'Rendering globe…'}</span>
-            </div>
-          ) : currentPrompt ? (
-            <div style={{ display: 'flex', flexDirection: 'column', flex: 1, animation: 'fade-up 0.18s ease forwards' }}>
-              <div style={{
-                fontSize: 10, letterSpacing: '0.14em', textTransform: 'uppercase',
-                color: 'var(--t3)', marginBottom: 10, fontWeight: 700,
-                fontFamily: 'var(--ff-u)',
-              }}>
-                {currentPrompt.promptType === 'country' ? 'Identify the highlighted country' : 'Name the capital'}
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, marginBottom: 15 }}>
-                <div style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontFamily: 'var(--ff-d)', fontSize: 27, fontWeight: 700,
-                  color: 'var(--t1)', lineHeight: 1.2,
-                  overflowWrap: 'anywhere',
-                }}>
-                  {currentPrompt.promptType === 'country'
-                    ? 'Name this country'
-                    : currentCountry ? `Capital of ${currentCountry.name}?` : '…'}
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 5, flexShrink: 0, minWidth: 96, paddingTop: 4 }}>
-                  <div style={{ fontSize: 12, color: 'var(--t3)', letterSpacing: '0.06em', lineHeight: 1 }}>
-                    {session.streak >= 5 ? '🔥 ' : '✦ '}x{session.streak}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'flex-end', gap: 4, lineHeight: 1 }}>
-                    <span style={{
-                      fontFamily: 'var(--ff-d)', fontSize: 26, fontWeight: 700,
-                      color: 'var(--gold-hi)', lineHeight: 1,
-                    }}>{session.score}</span>
-                    <span style={{ fontSize: 11, color: 'var(--t3)', letterSpacing: '0.06em', lineHeight: 1 }}>pts</span>
-                  </div>
-                </div>
-              </div>
-
-              {currentCountry && (
-                <div style={{
-                  display: 'inline-flex', alignItems: 'center',
-                  fontSize: 11, letterSpacing: '0.10em', textTransform: 'uppercase',
-                  color: 'var(--olive)', background: 'var(--green-soft)',
-                  border: '2px solid var(--ink)', borderRadius: 10,
-                  padding: '3px 9px', marginBottom: 12, alignSelf: 'flex-start',
-                  fontFamily: 'var(--ff-u)',
-                }}>
-                  {currentCountry.region}
-                </div>
-              )}
-
-              {hintLetter && (
-                <div style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '7px 10px',
-                  marginBottom: 14,
-                  borderRadius: 10,
-                  border: '2px solid var(--ink)',
-                  background: 'var(--green-soft)',
-                  color: 'var(--olive)',
-                  fontSize: 12,
-                  fontFamily: 'var(--ff-u)',
-                }}>
-                  Scout hint: starts with {hintLetter}
-                </div>
-              )}
-
-              {activeEffect?.type === 'streak-shield' && (
-                <div style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  padding: '7px 10px',
-                  marginBottom: 14,
-                  borderRadius: 10,
-                  border: '2px solid var(--ink)',
-                  background: 'var(--coral-soft)',
-                  color: 'var(--gold-hi)',
-                  fontSize: 12,
-                  fontFamily: 'var(--ff-u)',
-                }}>
-                  Streak Shield armed
-                </div>
-              )}
-
-              {!showFeedbackOk && !showFeedbackMiss && (
-                <div style={{
-                  display: 'flex', alignItems: 'center',
-                  border: showWrongFeedback
-                    ? '1px solid var(--miss)'
-                    : '2px solid var(--border-hi)',
-                  borderRadius: 10, overflow: 'hidden',
-                  background: showWrongFeedback ? 'var(--coral-soft)' : 'var(--bg)',
-                  transition: 'border-color 0.18s, box-shadow 0.18s',
-                  boxShadow: showWrongFeedback ? 'none' : undefined,
-                  marginBottom: 13,
-                  animation: showWrongFeedback ? 'shake 0.5s ease-in-out' : undefined,
-                  position: 'relative',
-                }}>
-                  <input
-                    ref={inputRef}
-                    type="text"
-                    onKeyDown={e => e.key === 'Enter' && handleSubmit()}
-                    disabled={!isPlaying || showWrongFeedback || promptLocked}
-                    placeholder="Type your answer…"
-                    autoComplete="off"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    style={{
-                      flex: 1, padding: '13px 16px',
-                      fontFamily: 'var(--ff-u)', fontSize: 15, fontWeight: 400,
-                      color: 'var(--t1)', background: 'transparent',
-                      border: 'none', outline: 'none',
-                      opacity: (!isPlaying || showWrongFeedback || promptLocked) ? 0.6 : 1,
-                      filter: fogActive && isCapitalPrompt ? 'blur(0.9px)' : 'none',
-                    }}
-                  />
-                  {fogActive && isCapitalPrompt && (
-                    <div style={{
-                      position: 'absolute',
-                      inset: 0,
-                      pointerEvents: 'none',
-                      background: 'repeating-linear-gradient(135deg, rgba(255,255,255,0.02) 0 6px, rgba(0,0,0,0.04) 6px 12px)',
-                      opacity: 0.55,
-                    }} />
-                  )}
-                  <button
-                    onClick={handleSubmit}
-                    disabled={!isPlaying || showWrongFeedback || promptLocked || freezeActive}
-                    style={{
-                      padding: '0 16px', height: 46,
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                      color: 'var(--olive)', borderLeft: '2px solid var(--border)',
-                      cursor: (!isPlaying || promptLocked || freezeActive) ? 'default' : 'pointer',
-                      background: freezeActive ? 'var(--coral-soft)' : 'none',
-                      opacity: (!isPlaying || promptLocked || freezeActive) ? 0.35 : 1,
-                      position: 'relative',
-                      zIndex: 1,
-                    }}
-                  >
-                    {freezeActive ? 'Frozen' : (
-                      <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6">
-                        <path d="M4,9 L14,9 M10,5 L14,9 L10,13"/>
-                      </svg>
-                    )}
-                  </button>
-                </div>
-              )}
-
-              {isPromptRendering && currentPrompt && (
-                <div style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 8,
-                  fontSize: 11, color: 'var(--t3)', letterSpacing: '0.06em',
-                  marginBottom: 12, fontFamily: 'var(--ff-u)',
-                }}>
-                  <div className="animate-spin" style={{ width: 12, height: 12, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)' }} />
-                  <span>{globeBooted ? 'Locating next target…' : 'Rendering globe…'}</span>
-                </div>
-              )}
-
-              {showFeedbackOk && (
-                <div style={{
-                  display: 'flex', alignItems: 'center', gap: 7,
-                  fontSize: 13, padding: '9px 13px', borderRadius: 10,
-                  marginBottom: 14,
-                  color: 'var(--ok-hi)', background: 'var(--green-soft)',
-                  border: '2px solid var(--ink)', fontWeight: 700,
-                }}>
-                  Correct
-                </div>
-              )}
-
-              {showFeedbackMiss && (
-                <div style={{
-                  display: 'flex', alignItems: 'center', gap: 7,
-                  padding: '9px 13px', borderRadius: 10, marginBottom: 14,
-                  color: 'var(--miss-hi)', background: 'var(--coral-soft)',
-                  border: '2px solid var(--ink)',
-                  fontFamily: 'var(--ff-d)', fontSize: 16, fontWeight: 700,
-                }}>
-                  {wrongAnswer}
-                </div>
-              )}
-
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 18 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
-                  <span style={{ fontSize: 11, color: 'var(--t3)', letterSpacing: '0.08em', textTransform: 'uppercase' }}>
-                    Powerups
-                  </span>
-                  <span style={{ fontSize: 11, color: 'var(--t3)' }}>
-                    {cooldownSecondsRemaining > 0 ? `Cooldown ${cooldownSecondsRemaining}s` : 'Ready'}
-                  </span>
-                </div>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-                  {[0, 1].map(slot => {
-                    const powerup = heldPowerups[slot];
-                    const disabled = !powerup || cooldownMsRemaining > 0 || !!activeEffect || !isPlaying;
-                    return (
-                      <button
-                        key={slot}
-                        onClick={() => powerup && activatePowerup(powerup)}
-                        disabled={disabled}
-                        title={powerup ? VERSUS_POWERUP_DESCRIPTIONS[powerup] : 'Empty slot'}
-                        style={{
-                          minHeight: 72,
-                          padding: '10px 12px',
-                          borderRadius: 10,
-                          border: powerup ? '2px solid var(--ink)' : '2px dashed var(--border)',
-                          background: powerup ? 'var(--sun-soft)' : 'var(--bg)',
-                          textAlign: 'left',
-                          opacity: disabled ? 0.6 : 1,
-                          cursor: disabled ? 'default' : 'pointer',
-                        }}
-                      >
-                        {powerup ? (
-                          <>
-                            <div style={{ fontSize: 12, color: 'var(--gold-hi)', fontFamily: 'var(--ff-u)', marginBottom: 4 }}>
-                              {VERSUS_POWERUP_LABELS[powerup]}
-                            </div>
-                            <div style={{ fontSize: 11, color: 'var(--t3)', lineHeight: 1.35 }}>
-                              {VERSUS_POWERUP_DESCRIPTIONS[powerup]}
-                            </div>
-                          </>
-                        ) : (
-                          <div style={{ fontSize: 12, color: 'var(--t3)', fontFamily: 'var(--ff-u)' }}>
-                            Empty slot
-                          </div>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {isPlaying && !showFeedbackOk && !showFeedbackMiss && !showWrongFeedback && !promptLocked && (
-                <div className="game-action-row" style={{ gap: 8, marginTop: 'auto', paddingTop: 22 }}>
-                  <button
-                    onClick={handleSkip}
-                    style={{
-                      flex: 1, padding: '10px 14px', borderRadius: 10,
-                      fontSize: 12, letterSpacing: '0.05em', fontWeight: 700,
-                      border: '2px solid var(--border)', color: 'var(--t2)',
-                      background: 'transparent', cursor: 'pointer',
-                      fontFamily: 'var(--ff-u)',
-                    }}
-                  >
-                    Skip
-                  </button>
-                </div>
-              )}
+        {isMatchFinished ? null
+          : isWaitingForOpponent || session.phase === 'idle' || !currentPrompt ? (
+            <div className="flex items-center gap-3 pb-3 muted">
+              <span className="spinner" />
+              {isWaitingForOpponent ? 'You’re done. Waiting for the others to finish' : 'Getting the map ready'}
             </div>
           ) : (
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 10,
-              color: 'var(--t3)', fontSize: 12, letterSpacing: '0.08em',
-              marginTop: 36,
-            }}>
-              <div style={{
-                width: 6, height: 6, borderRadius: '50%',
-                background: 'var(--gold)', animation: 'blink 1s ease-in-out infinite',
-              }} />
-              <span>Locating…</span>
-            </div>
-          )}
-        </div>
-      </div>
+            <>
+              <div className="ask">
+                <h2>{question}</h2>
+                {currentCountry && <span className="chip">{currentCountry.region}</span>}
+              </div>
 
-      <div className="responsive-globe-panel" style={{
-        flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
-        overflow: 'hidden', position: 'relative', background: 'var(--s1)',
-        filter: fogActive && !isCapitalPrompt ? 'blur(4px)' : 'none',
-        transition: 'filter 0.18s ease',
-      }}>
-        <PopBackdrop />
-        <button
-          onClick={() => setRecenterToken((value) => value + 1)}
-          title="Recenter globe"
-          style={{
-            position: 'absolute', top: 18, right: 18, zIndex: 12,
-            display: 'inline-flex', alignItems: 'center', gap: 8,
-            padding: '8px 12px', borderRadius: 999,
-            border: '2px solid var(--ink)', background: 'var(--bg)', color: 'var(--ink)', fontWeight: 800, boxShadow: 'var(--pop-shadow)', cursor: 'pointer',
-            fontFamily: 'var(--ff-u)', fontSize: 11, letterSpacing: '0.08em',
-            textTransform: 'uppercase',
-          }}
-        >
-          <svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.5">
-            <circle cx="9" cy="9" r="5.2" />
-            <path d="M9 1.8v2.2M9 14v2.2M1.8 9H4M14 9h2.2" />
-          </svg>
-          Recenter
-        </button>
-        <OrbisGlobe
-          colorMap={colorMap}
-          currentId={pendingPrompt?.countryId ?? currentPrompt?.countryId ?? null}
-          focusToken={focusToken}
-          recenterToken={recenterToken}
-          onReady={handleGlobeReady}
-          onTargetReady={commitRenderedPrompt}
-          promptIndex={promptIndex}
-        />
-        <ResultFlash trigger={flash} />
-      </div>
+              <div className={`answer ${isRight ? 'is-right' : showWrongFeedback ? 'is-wrong' : ''}`}>
+                <input
+                  ref={inputRef}
+                  type="text"
+                  aria-label={question}
+                  placeholder={freezeActive ? 'Frozen by your opponent' : 'Type your answer'}
+                  readOnly={!isPlaying || showWrongFeedback || isRight}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleSubmit(); }}
+                  enterKeyHint="go"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="words"
+                  spellCheck={false}
+                  style={{ filter: fogActive && isCapitalPrompt ? 'blur(3px)' : undefined }}
+                />
+                <button type="button" aria-label="Submit answer" disabled={freezeActive} onMouseDown={(e) => e.preventDefault()} onClick={handleSubmit}>
+                  {freezeActive ? 'Frozen' : <Icon name="submit" />}
+                </button>
+              </div>
+
+              <div className="ask-actions">
+                <p className={`verdict ${showWrongFeedback ? 'is-wrong' : !hintLetter && lastResult ? 'is-right' : ''}`} role="status">
+                  {showWrongFeedback ? <strong>{wrongAnswer}</strong>
+                    : hintLetter ? `Scout: it starts with ${hintLetter}.`
+                    : lastResult ? <strong>{lastResult}</strong>
+                    : streakShieldReady ? 'Your streak is shielded.' : null}
+                </p>
+                <button type="button" className="btn btn-plain" onMouseDown={(e) => e.preventDefault()} onClick={handleSkip} disabled={!isPlaying || showWrongFeedback}>Skip</button>
+              </div>
+
+              {/* Powerups are earned at 3 and 5 in a row. */}
+              <div className="grid grid-cols-2 gap-2 pb-2 pt-1">
+                {[0, 1].map((slot) => {
+                  const powerup = heldPowerups[slot];
+                  if (!powerup) {
+                    return (
+                      <p key={slot} className="note flex items-center text-[15px] muted">
+                        {slot === 0 || heldPowerups.length ? `Get ${rewardState === 'none' ? 3 : 5} in a row to earn a power-up` : 'Empty slot'}
+                      </p>
+                    );
+                  }
+                  return (
+                    <button
+                      key={slot}
+                      type="button"
+                      className="btn flex-col !items-start !gap-0 text-left"
+                      onClick={() => activatePowerup(powerup)}
+                      disabled={cooldownMsRemaining > 0 || !!activeEffect || !isPlaying}
+                    >
+                      {VERSUS_POWERUP_LABELS[powerup]}
+                      <span className="text-[15px] font-medium muted">
+                        {cooldownSecondsRemaining > 0 ? `Ready in ${cooldownSecondsRemaining}s` : VERSUS_POWERUP_DESCRIPTIONS[powerup]}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          )}
+      </Stage>
 
       {isMatchFinished && (
-        <div style={{
-          position: 'fixed', inset: 0, zIndex: 100,
-          background: 'rgba(31,26,46,0.6)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center',
-        }}>
-          <div style={{
-            background: 'var(--bg)', border: '2px solid var(--border)',
-            borderRadius: 10, padding: '40px min(50px, 7vw)',
-            width: 'min(420px, 92vw)', textAlign: 'center',
-            boxShadow: '6px 6px 0 var(--ink)',
-          }}>
-            <h2 style={{
-              fontFamily: 'var(--ff-d)', fontSize: 36, color: 'var(--t1)', marginBottom: 8,
-            }}>
-              {versusHook.lobbyState?.status === 'finished' ? 'Host Disconnected' :
-                (didUserWin ? 'Victory!' : didUserDraw ? 'Draw!' : 'Defeat!')
-              }
+        <div className="overlay" role="dialog" aria-modal="true" aria-label="Match finished">
+          <div className="panel flex flex-col gap-5">
+            <h2 className="text-4xl">
+              {hostDisconnected ? 'The host left' : didUserWin ? 'You won' : didUserDraw ? 'It’s a draw' : 'You lost this one'}
             </h2>
-            <div style={{ marginBottom: 30, color: 'var(--t3)', fontSize: 14 }}>
-              Final Scores
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginBottom: 30 }}>
-              {leaderboardPlayers.map((player, index) => {
-                const isSelf = player.userId === user.id;
-                const isLeader = player.score === topScore && topScore > 0;
-
-                return (
-                  <div
-                    key={player.userId}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '12px',
-                      background: 'var(--s1)',
-                      borderRadius: 10,
-                      border: isSelf ? '2px solid var(--ink)' : '1px solid transparent',
-                    }}
-                  >
-                    <span>
-                      #{index + 1} {player.emoji} {player.username}{isSelf ? ' (You)' : ''}
-                    </span>
-                    <span style={{ color: isLeader ? 'var(--coral)' : 'var(--ink)' }}>
-                      {player.score} · x{player.streak}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-
-            <button
-              onClick={onBackToMenu}
-              style={{
-                width: '100%', padding: '12px',
-                background: 'var(--coral-soft)', border: '2px solid var(--ink)',
-                color: 'var(--gold-hi)', borderRadius: 10, cursor: 'pointer',
-                fontFamily: 'var(--ff-u)', fontSize: 13, textTransform: 'uppercase', letterSpacing: '0.1em',
-              }}
-            >
-              Return to Menu
-            </button>
+            {standings}
+            <button type="button" className="btn btn-primary btn-lg" onClick={onBackToMenu} autoFocus>Back to menu</button>
           </div>
         </div>
       )}
-    </div>
+    </>
   );
 }

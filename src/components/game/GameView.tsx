@@ -1,10 +1,11 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { GlobeMap as OrbisGlobe } from './GlobeMap';
 import { UsStatesMap } from './UsStatesMap';
-import { ResultFlash } from './ResultFlash';
 import { GameOverModal } from './GameOverModal';
 import { TeachingPanel } from './TeachingPanel';
-import { PopBackdrop } from '../ui/PopBackdrop';
+import { Bar, Stage } from '../ui/Stage';
+import type { MapPadding } from '../ui/Stage';
+import { Icon } from '../ui/Icon';
 import type { GamePrompt, GameSettings, GlobalStats } from '../../types';
 import { useGameEngine, buildAdaptiveQueue, buildReviewQueue } from '../../hooks/useGameEngine';
 import { useLearnEngine } from '../../hooks/useLearnEngine';
@@ -23,6 +24,7 @@ interface GameViewProps {
   globalStats: GlobalStats;
   personalBests: Record<string, number>;
   onBackToMenu: () => void;
+  onPlayAgain: () => void;
   onViewProgress: () => void;
   onViewLeaderboard: () => void;
   onPractice: () => void;
@@ -32,16 +34,16 @@ interface GameViewProps {
 }
 
 type InputState = 'idle' | 'correct' | 'fuzzy' | 'wrong';
-type FlashTrigger = { points?: number; type: 'correct' | 'wrong' | 'fuzzy' | 'skip'; label?: string } | null;
 
 const MODE_LABELS: Record<string, string> = {
   country: 'Countries', capital: 'Capitals', both: 'Both',
-  practice: 'Practice', learn: 'Learn', review: 'Daily Review',
+  practice: 'Practice', learn: 'Learn', review: 'Daily review',
 };
 
 const FEEDBACK_DELAY_MS = 90;
-const SKIP_DELAY_MS = 420;
-const WRONG_DELAY_MS = 650;
+// How long the right answer stays up after a miss. Untimed play can afford a
+// proper look at where the place is.
+const REVEAL_MS = { timed: 1000, untimed: 2000 };
 
 function formatTime(s: number): string {
   const m = Math.floor(s / 60);
@@ -49,27 +51,23 @@ function formatTime(s: number): string {
   return `${m}:${String(sec).padStart(2, '0')}`;
 }
 
-export function GameView({ settings, globalStats, personalBests, onBackToMenu, onViewProgress, onViewLeaderboard, onPractice, progress, user, onSubmitScore }: GameViewProps) {
+export function GameView({ settings, globalStats, personalBests, onBackToMenu, onPlayAgain, onViewProgress, onViewLeaderboard, onPractice, progress, user, onSubmitScore }: GameViewProps) {
   const [currentPrompt, setCurrentPrompt] = useState<GamePrompt | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<GamePrompt | null>(null);
   const [inputState, setInputState]         = useState<InputState>('idle');
-  const [flash, setFlash]                   = useState<FlashTrigger>(null);
   const [queueTotal, setQueueTotal]         = useState(0);
   const [isNewBest, setIsNewBest]           = useState(false);
   const [wrongAnswer, setWrongAnswer]       = useState('');
   const [showWrongFeedback, setShowWrongFeedback] = useState(false);
-  const [promptIndex, setPromptIndex]       = useState(0);
   const [focusToken, setFocusToken]         = useState(0);
-  const [globeBooted, setGlobeBooted]       = useState(false);
   const [isPromptRendering, setIsPromptRendering] = useState(true);
-  const [recenterToken, setRecenterToken]   = useState(0);
   const [hintUsed, setHintUsed]             = useState(false);
   const [reviewEmpty, setReviewEmpty]       = useState(false);
-  // Locate mode: transient per-country color overrides while feedback shows
-  // (clicked country flashes red, the real target flashes green).
+  // Locate mode: the wrong country that was clicked, coloured while feedback shows.
   const [locateFlash, setLocateFlash]       = useState<Record<string, import('../../types').CountryColorState>>({});
   const [hintMsg, setHintMsg]               = useState('');
-  const [lastPoints, setLastPoints]         = useState<number | null>(null);
+  // What just happened, shown beside the next question so play never stalls.
+  const [lastResult, setLastResult]         = useState<{ text: string; points: number } | null>(null);
   // A fun fact about the country just answered, shown while the next prompt is up.
   const [recentFact, setRecentFact]         = useState<{ id: string; text: string } | null>(null);
   const factSaltRef = useRef(0);
@@ -87,6 +85,7 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
   const countryMap = dataset.byId;
   const countries = dataset.entries;
   const placeNoun = isUsStates ? 'state' : 'country';
+  const revealMs = settings.noTimeLimit ? REVEAL_MS.untimed : REVEAL_MS.timed;
 
   const timeMode = getTimeMode(settings.timeLimitSeconds, settings.noTimeLimit);
   const modeKey  = `${settings.mode}_${timeMode}`;
@@ -109,7 +108,7 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
   const standardEngine = useGameEngine(recordAttempt, handleFinish);
   const learnEngine     = useLearnEngine(progress.progress, progress.confusions, globalStats, recordAttempt, handleFinish);
   const engine          = isLearnMode ? learnEngine : standardEngine;
-  const { session, getFirstPrompt, submitAnswer, submitSkip, pause, resume, endGame, reset } = engine;
+  const { session, getFirstPrompt, submitAnswer, submitSkip, pause, resume, endGame } = engine;
   sessionRef.current = session;
   const acknowledgeTeaching = isLearnMode ? learnEngine.acknowledgeTeaching : () => null;
 
@@ -120,13 +119,12 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     setIsPromptRendering(Boolean(nextPrompt));
 
     if (inputRef.current) {
-      inputRef.current.blur();
+      // Keep focus: blurring would close and reopen the phone keyboard.
       inputRef.current.value = '';
     }
 
     setHintUsed(false);
     setHintMsg('');
-    setLastPoints(null);
 
     if (!nextPrompt) {
       return;
@@ -155,24 +153,26 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
       // Locate/flag prompts never highlight the target — the highlight would
       // answer the question (finding it / naming its flag's owner).
       const hideTarget = (activePrompt.answerFormat === 'locate' || activePrompt.answerFormat === 'flag')
-        && session.phase !== 'teaching';
+        && session.phase !== 'teaching' && !showWrongFeedback;
       if (!hideTarget) {
         map[activePrompt.countryId] = session.phase === 'teaching' ? 'teaching' : 'current';
       }
     }
     for (const [id, state] of Object.entries(locateFlash)) map[id] = state;
     return map;
-  }, [currentPrompt, locateFlash, pendingPrompt, session.answered, session.phase, session.skipped, session.wrong, topic]);
+  }, [currentPrompt, locateFlash, pendingPrompt, session.answered, session.phase, session.skipped, session.wrong, showWrongFeedback, topic]);
 
   const handleTimerExpire = useCallback(() => {
     endGame(session.score, session.maxStreak);
   }, [endGame, session.score, session.maxStreak]);
 
-  const { timeRemaining, start: startTimer, pause: pauseTimer, resume: resumeTimer, reset: resetTimer } =
+  const { timeRemaining, start: startTimer, pause: pauseTimer, resume: resumeTimer } =
     useTimer(settings.timeLimitSeconds, settings.noTimeLimit, handleTimerExpire);
 
   const commitRenderedPrompt = useCallback((token: number) => {
-    if (token !== focusTokenRef.current) {
+    // The map also reports in when it moves to reveal a missed answer; only a
+    // waiting prompt needs committing.
+    if (token !== focusTokenRef.current || !pendingPromptRef.current) {
       return;
     }
 
@@ -187,10 +187,6 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
       startTimer();
     }
   }, [session.phase, settings.noTimeLimit, startTimer]);
-
-  const handleGlobeReady = useCallback(() => {
-    setGlobeBooted(true);
-  }, []);
 
   useEffect(() => {
     if (isLearnMode) {
@@ -265,16 +261,10 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     }
   }, [currentPrompt, inputState, isPromptRendering, session.phase]);
 
-  function triggerFlash(f: FlashTrigger) {
-    setFlash(null);
-    requestAnimationFrame(() => setFlash(f));
-  }
-
   function handleAcknowledge() {
     const next = acknowledgeTeaching();
     if (next) {
       queuePromptForRender(next);
-      setPromptIndex(i => i + 1);
     }
   }
 
@@ -288,8 +278,14 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     setRecentFact(text ? { id: countryId, text } : null);
   }, [topic, isLearnMode, settings.noTimeLimit]);
 
+  const answerText = useCallback((prompt: GamePrompt) => {
+    const entry = countryMap.get(prompt.countryId);
+    return (prompt.promptType === 'country' ? entry?.name : entry?.capital) ?? '';
+  }, [countryMap]);
+
   const handleSubmit = useCallback(() => {
     if (!currentPrompt || session.phase !== 'playing') return;
+    if (isPromptRendering || showWrongFeedback || inputState !== 'idle') return;
     const trimmed = inputRef.current?.value.trim() ?? '';
     if (!trimmed) return;
 
@@ -299,35 +295,30 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
 
     if (result.tier === 'wrong') {
       setInputState('wrong');
-      setWrongAnswer(result.correctAnswer);
+      setLastResult(null);
+      setWrongAnswer(`It’s ${result.correctAnswer}.`);
       setShowWrongFeedback(true);
-      triggerFlash({ type: 'wrong' });
       setTimeout(() => {
         setShowWrongFeedback(false);
         setInputState('idle');
         queuePromptForRender(result.nextPrompt ?? null);
-        setPromptIndex(i => i + 1);
-      }, WRONG_DELAY_MS);
+      }, revealMs);
     } else if (result.tier === 'fuzzy') {
       setInputState('fuzzy');
-      setLastPoints(result.points ?? null);
-      triggerFlash({ type: 'fuzzy', points: result.points });
+      setLastResult({ text: `Close enough: ${answerText(currentPrompt)}`, points: result.points ?? 0 });
       setTimeout(() => {
         setInputState('idle');
         queuePromptForRender(result.nextPrompt ?? null);
-        setPromptIndex(i => i + 1);
       }, FEEDBACK_DELAY_MS);
     } else {
       setInputState('correct');
-      setLastPoints(result.points ?? null);
-      triggerFlash({ type: 'correct', points: result.points });
+      setLastResult({ text: answerText(currentPrompt), points: result.points ?? 0 });
       setTimeout(() => {
         setInputState('idle');
         queuePromptForRender(result.nextPrompt ?? null);
-        setPromptIndex(i => i + 1);
       }, FEEDBACK_DELAY_MS);
     }
-  }, [currentPrompt, session.phase, session.streak, submitAnswer, hintUsed, queuePromptForRender, showFactFor]);
+  }, [currentPrompt, session.phase, session.streak, submitAnswer, hintUsed, isPromptRendering, showWrongFeedback, inputState, revealMs, queuePromptForRender, showFactFor, answerText]);
 
   function handleHint() {
     if (hintUsed || !currentPrompt || session.phase !== 'playing') return;
@@ -336,15 +327,14 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     setHintUsed(true);
     if (currentPrompt.answerFormat === 'locate') {
       // The name is already on screen — the useful hint is where to look.
-      setHintMsg(`It's in ${currentCountry.region} · −50% points`);
+      setHintMsg(`It’s in ${currentCountry.region}.`);
       return;
     }
-    const ans = currentPrompt.promptType === 'country' ? currentCountry.name : currentCountry.capital;
-    setHintMsg(`Starts with "${ans[0].toUpperCase()}" · −50% points`);
+    setHintMsg(`Starts with ${answerText(currentPrompt)[0].toUpperCase()}.`);
   }
 
   const handleLocateClick = useCallback((clickedId: string | null) => {
-    if (!clickedId) return; // ocean / empty space
+    if (!clickedId || !countryMap.has(clickedId)) return; // open sea, or a territory that isn't in the quiz
     const prompt = currentPrompt;
     if (!prompt || prompt.answerFormat !== 'locate') return;
     if (session.phase !== 'playing' || isPromptRendering || showWrongFeedback) return;
@@ -355,57 +345,43 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
 
     if (result.tier === 'wrong') {
       setInputState('wrong');
-      setWrongAnswer(`That was ${result.clickedName} — ${result.correctAnswer} is shown in green`);
+      setLastResult(null);
+      setWrongAnswer(`That’s ${result.clickedName}. ${result.correctAnswer} is here, in magenta.`);
       setShowWrongFeedback(true);
-      setLocateFlash({ [clickedId]: 'wrong', [prompt.countryId]: 'correct' });
-      triggerFlash({ type: 'wrong' });
+      setLocateFlash({ [clickedId]: 'wrong' });
       setTimeout(() => {
         setLocateFlash({});
         setShowWrongFeedback(false);
         setInputState('idle');
         queuePromptForRender(result.nextPrompt ?? null);
-        setPromptIndex(i => i + 1);
-      }, WRONG_DELAY_MS);
+      }, revealMs);
     } else {
       setInputState('correct');
-      setLastPoints(result.points ?? null);
-      triggerFlash({ type: 'correct', points: result.points });
+      setLastResult({ text: result.matchedName, points: result.points ?? 0 });
       setTimeout(() => {
         setInputState('idle');
         queuePromptForRender(result.nextPrompt ?? null);
-        setPromptIndex(i => i + 1);
       }, FEEDBACK_DELAY_MS);
     }
-  }, [currentPrompt, session.phase, session.streak, isPromptRendering, showWrongFeedback, standardEngine, hintUsed, queuePromptForRender, showFactFor]);
+  }, [currentPrompt, session.phase, session.streak, isPromptRendering, showWrongFeedback, standardEngine, hintUsed, revealMs, queuePromptForRender, showFactFor, countryMap]);
 
   function handleSkip() {
-    if (!currentPrompt || session.phase !== 'playing') return;
+    if (!currentPrompt || session.phase !== 'playing' || showWrongFeedback) return;
     const result = submitSkip(currentPrompt);
     if (result) {
       showFactFor(currentPrompt.countryId, true);
-      setWrongAnswer(result.correctAnswer);
+      setLastResult(null);
+      setWrongAnswer(`It’s ${result.correctAnswer}.`);
       setShowWrongFeedback(true);
-      triggerFlash({ type: 'skip' });
       setTimeout(() => {
         setShowWrongFeedback(false);
         queuePromptForRender(result.nextPrompt ?? null);
-        setPromptIndex(i => i + 1);
-      }, SKIP_DELAY_MS);
+      }, revealMs);
     }
   }
 
   function handlePause()  { pause(); pauseTimer(); }
   function handleResume() { resume(); resumeTimer(); }
-  function handleReset()  {
-    timerStartedRef.current = false;
-    pendingPromptRef.current = null;
-    reset(); resetTimer();
-    setPendingPrompt(null);
-    setCurrentPrompt(null);
-    setIsPromptRendering(true);
-    setInputState('idle');
-    onBackToMenu();
-  }
   function handleEnd() {
     timerStartedRef.current = false;
     endGame(session.score, session.maxStreak);
@@ -433,572 +409,154 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
   const activePrompt     = pendingPrompt ?? currentPrompt;
   const isLocate         = currentPrompt?.answerFormat === 'locate';
   const isFlag           = currentPrompt?.answerFormat === 'flag';
-  const mapLocateActive  = activePrompt?.answerFormat === 'locate';
-  // Both locate and flag prompts keep the map neutral (no target highlight/fly-to).
-  const mapTargetHidden  = mapLocateActive || activePrompt?.answerFormat === 'flag';
+  // Locate and flag prompts keep the map neutral until the answer is revealed.
+  const mapLocateActive  = activePrompt?.answerFormat === 'locate' && !showWrongFeedback;
+  const mapTargetHidden  = mapLocateActive || (activePrompt?.answerFormat === 'flag' && !showWrongFeedback);
   const isPlaying        = session.phase === 'playing';
   const isPaused         = session.phase === 'paused';
-  const isTeaching       = session.phase === 'teaching';
-  const showFeedbackOk   = (inputState === 'correct' || inputState === 'fuzzy') && !!currentCountry;
-  const showFeedbackMiss = inputState === 'wrong' && !!wrongAnswer;
-  const promptLocked     = isPromptRendering || !currentPrompt;
-  const streak           = session.streak;
-  const progressPercent = queueTotal > 0 ? Math.min((completed / queueTotal) * 100, 100) : 0;
+  const isTeaching       = session.phase === 'teaching' && !showWrongFeedback && inputState === 'idle';
+  const isRight          = inputState === 'correct' || inputState === 'fuzzy';
+
+  const question = !currentPrompt || !currentCountry ? ''
+    : isLocate ? `Find ${currentCountry.name}`
+    : isFlag ? 'Whose flag is this?'
+    : currentPrompt.promptType === 'country' ? `Which ${placeNoun} is this?`
+    : `What is the capital of ${currentCountry.name}?`;
+
+  const factCountry = recentFact && recentFact.id !== currentPrompt?.countryId && !showWrongFeedback && isPlaying
+    ? countryMap.get(recentFact.id) : undefined;
+
+  const mapProps = {
+    colorMap,
+    currentId: mapTargetHidden ? null : (activePrompt?.countryId ?? null),
+    focusToken,
+    onLocateClick: mapLocateActive ? handleLocateClick : undefined,
+    onTargetReady: commitRenderedPrompt,
+  };
 
   return (
-    <div className="responsive-split-shell gameplay-shell">
-
-      {/* ── LEFT PANEL ── */}
-      <div className="responsive-side-panel" style={{
-        flex: '0 0 38%', minWidth: 320, maxWidth: 480,
-        display: 'flex', flexDirection: 'column',
-        borderRight: '3px solid var(--ink)',
-        background: 'var(--s1)',
-        position: 'relative', overflow: 'hidden',
-      }}>
-        {/* Top bar */}
-        <div className="game-top-bar" style={{
-          alignItems: 'center', gap: 12,
-          padding: '15px 20px',
-          borderBottom: '2px solid var(--border)',
-          background: 'var(--bg)',
-          flexShrink: 0,
-        }}>
-          <button
-            onClick={onBackToMenu}
-            style={{
-              display: 'flex', alignItems: 'center', gap: 5,
-              fontSize: 12, color: 'var(--t3)', letterSpacing: '0.05em',
-              padding: '4px 8px', borderRadius: 10, border: 'none', background: 'none',
-              cursor: 'pointer', transition: 'color 0.14s', fontFamily: 'var(--ff-u)',
-            }}
+    <>
+      <Stage
+        layout={isTeaching ? 'sheet' : 'dock'}
+        map={(padding: MapPadding) => (isUsStates
+          ? <UsStatesMap {...mapProps} padding={padding} />
+          : <OrbisGlobe {...mapProps} padding={padding} freezeFocus={mapLocateActive} />)}
+        bar={(
+          <Bar
+            title={isUsStates && settings.mode === 'country' ? 'US states' : MODE_LABELS[settings.mode] ?? settings.mode}
+            onBack={onBackToMenu}
+            progress={reviewEmpty ? undefined : { done: completed, total: queueTotal }}
           >
-            <svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.6">
-              <path d="M11,4 L6,9 L11,14"/>
-            </svg>
-            Back
-          </button>
-
-          <div style={{
-            flex: 1, textAlign: 'center',
-            fontFamily: 'var(--ff-d)', fontSize: 15, fontWeight: 700,
-            letterSpacing: '0.09em', color: 'var(--t2)',
-            minWidth: 120,
-          }}>
-            {MODE_LABELS[settings.mode] ?? settings.mode}
-          </div>
-
-          {/* Timer */}
-          {!settings.noTimeLimit && (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-              <TimerRing timeRemaining={timeRemaining} totalSeconds={settings.timeLimitSeconds} />
-            </div>
-          )}
-          {settings.noTimeLimit && (
-            <span style={{ fontSize: 14, color: 'var(--t3)', flexShrink: 0 }}>∞</span>
-          )}
-
-          {/* Pause/Resume */}
-          <button
-            onClick={isPaused ? handleResume : handlePause}
-            title={isPaused ? 'Resume' : 'Pause'}
-            style={{
-              fontSize: 14, color: 'var(--t3)', cursor: 'pointer',
-              border: 'none', background: 'none', padding: 4, flexShrink: 0,
-            }}
-          >
-            {isPaused ? '▶' : '⏸'}
-          </button>
-          <button
-            onClick={handleEnd}
-            title="End game"
-            style={{
-              fontSize: 11, color: 'var(--t3)', cursor: 'pointer',
-              border: '2px solid var(--border)', borderRadius: 10,
-              background: 'none', padding: '3px 7px', flexShrink: 0,
-              fontFamily: 'var(--ff-u)', letterSpacing: '0.04em',
-            }}
-          >
-            End
-          </button>
-        </div>
-
-        {/* Progress pips */}
-        {session.phase !== 'gameover' && (
-          <div className="game-progress-strip" style={{
-            alignItems: 'center', gap: 14,
-            padding: '11px 20px', borderBottom: '2px solid var(--border)',
-            background: 'var(--s1)', flexShrink: 0,
-          }}>
-            <div style={{
-              position: 'relative',
-              flex: 1,
-              height: 6,
-              borderRadius: 999,
-              overflow: 'hidden',
-              background: 'var(--green-soft)',
-            }}>
-              <div style={{
-                width: `${progressPercent}%`,
-                height: '100%',
-                borderRadius: 999,
-                background: 'repeating-linear-gradient(90deg, var(--olive) 0 16px, rgba(47,158,68,0.45) 16px 22px)',
-                transition: 'width 0.25s ease',
-              }} />
-            </div>
-            <div style={{ fontSize: 11, color: 'var(--t3)', letterSpacing: '0.06em', whiteSpace: 'nowrap' }}>
-              {completed}&thinsp;/&thinsp;{queueTotal || '…'}
-            </div>
-          </div>
-        )}
-
-        {/* Body (scrollable) */}
-        <div className="responsive-panel-body" style={{
-          flex: 1, overflowY: 'auto', overflowX: 'hidden',
-          padding: '28px 28px 20px',
-          display: 'flex', flexDirection: 'column',
-        }}>
-          {session.phase === 'gameover' ? null
-          : reviewEmpty ? (
-            <div style={{ marginTop: 48, textAlign: 'center' }}>
-              <div style={{ fontSize: 34, marginBottom: 14 }}>🌿</div>
-              <div style={{ fontFamily: 'var(--ff-d)', fontSize: 20, color: 'var(--t1)', marginBottom: 8 }}>
-                Nothing due today
-              </div>
-              <div style={{ fontSize: 13, color: 'var(--t3)', lineHeight: 1.6, marginBottom: 22 }}>
-                Your reviews are all caught up — come back tomorrow,<br />
-                or learn something new in the meantime.
-              </div>
-              <button
-                onClick={onBackToMenu}
-                style={{
-                  fontSize: 12, letterSpacing: '0.06em', fontFamily: 'var(--ff-u)',
-                  padding: '9px 20px', borderRadius: 10, cursor: 'pointer',
-                  border: '2px solid var(--border-hi)', background: 'var(--bg)', color: 'var(--t2)',
-                }}
-              >
-                Back to menu
+            {session.streak > 1 && <span className="bar-stat"><strong>{session.streak}</strong> in a row</span>}
+            <span className="bar-stat"><strong>{session.score.toLocaleString()}</strong> pts</span>
+            {!settings.noTimeLimit && (
+              <span className={`bar-stat ${timeRemaining <= 10 ? 'is-low' : ''}`} role="timer">
+                <strong>{formatTime(timeRemaining)}</strong>
+              </span>
+            )}
+            {!settings.noTimeLimit && (
+              <button type="button" className="btn btn-plain btn-icon" onClick={handlePause} disabled={!isPlaying} aria-label="Pause">
+                <Icon name="pause" />
               </button>
-            </div>
-          )
-          : session.phase === 'idle' ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--t3)', fontSize: 12, letterSpacing: '0.08em', marginTop: 36 }}>
-              <div className="animate-spin" style={{ width: 18, height: 18, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)' }} />
-              <span>Loading…</span>
-            </div>
-          ) : !currentPrompt && isPromptRendering ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--t3)', fontSize: 12, letterSpacing: '0.08em', marginTop: 36 }}>
-              <div className="animate-spin" style={{ width: 18, height: 18, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)' }} />
-              <span>{globeBooted ? 'Rendering target…' : isUsStates ? 'Rendering map…' : 'Rendering globe…'}</span>
-            </div>
-          ) : isTeaching && currentCountry && currentPrompt && !showFeedbackOk && !showFeedbackMiss && !showWrongFeedback ? (
-            <TeachingPanel
-              country={currentCountry}
-              promptType={currentPrompt.promptType}
-              score={session.score}
-              streak={session.streak}
-              confusedWith={teachingConfusedWith}
-              borders={topic === 'world' ? teachingBorders : undefined}
-              showFacts={topic === 'world'}
-              onAcknowledge={handleAcknowledge}
-            />
-          ) : currentPrompt ? (
-            <div style={{ display: 'flex', flexDirection: 'column', flex: 1, animation: 'fade-up 0.18s ease forwards' }}>
-              {/* Eyebrow */}
-              <div style={{
-                fontSize: 10, letterSpacing: '0.14em', textTransform: 'uppercase',
-                color: 'var(--t3)', marginBottom: 10, fontWeight: 700,
-                fontFamily: 'var(--ff-u)',
-              }}>
-                {isLocate
-                  ? 'Find it on the map'
-                  : isFlag
-                    ? 'Whose flag is this?'
-                    : currentPrompt.promptType === 'country' ? `Identify the highlighted ${placeNoun}` : 'Name the capital'}
-              </div>
-
+            )}
+            <button type="button" className="btn btn-plain" onClick={handleEnd} disabled={!isPlaying && !isTeaching}>Finish</button>
+          </Bar>
+        )}
+        aside={factCountry && recentFact
+          ? <DidYouKnow key={recentFact.text} country={factCountry} fact={recentFact.text} />
+          : undefined}
+      >
+        {reviewEmpty ? (
+          <div className="flex flex-col items-start gap-3 pb-3">
+            <h2 className="text-2xl">Nothing to review today</h2>
+            <p>You’re caught up. Come back tomorrow, or learn somewhere new now.</p>
+            <button type="button" className="btn btn-primary" onClick={onBackToMenu}>Back to menu</button>
+          </div>
+        ) : isTeaching && currentCountry && currentPrompt ? (
+          <TeachingPanel
+            country={currentCountry}
+            promptType={currentPrompt.promptType}
+            confusedWith={teachingConfusedWith}
+            borders={topic === 'world' ? teachingBorders : undefined}
+            showFacts={topic === 'world'}
+            onAcknowledge={handleAcknowledge}
+          />
+        ) : currentPrompt ? (
+          <>
+            <div className="ask">
               {isFlag && currentCountry?.alpha2 && (
-                <img
-                  src={`/flags/${currentCountry.alpha2}.svg`}
-                  alt="Mystery flag"
-                  width={92}
-                  height={92}
-                  style={{
-                    borderRadius: '50%', marginBottom: 14, alignSelf: 'flex-start',
-                    boxShadow: '0 2px 12px rgba(0,0,0,0.22)',
-                  }}
-                />
+                <img className="flag" src={`/flags/${currentCountry.alpha2}.svg`} alt="The flag to identify" width={76} height={76} />
               )}
+              <h2>{question}</h2>
+              {/* Locate and flag prompts leave the region out: it gives too much away. */}
+              {currentCountry && !isLocate && !isFlag && <span className="chip">{currentCountry.region}</span>}
+            </div>
 
-              <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, marginBottom: 15 }}>
-                <div style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontFamily: 'var(--ff-d)', fontSize: 27, fontWeight: 700,
-                  color: 'var(--t1)', lineHeight: 1.2,
-                  overflowWrap: 'anywhere',
-                }}>
-                  {isLocate
-                    ? (currentCountry ? `Find ${currentCountry.name}` : '…')
-                    : isFlag
-                      ? 'Name this country'
-                      : currentPrompt.promptType === 'country'
-                        ? `Name this ${placeNoun}`
-                        : currentCountry ? `Capital of ${currentCountry.name}?` : '…'}
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 5, flexShrink: 0, minWidth: 96, paddingTop: 4 }}>
-                  <div style={{ fontSize: 12, color: 'var(--t3)', letterSpacing: '0.06em', lineHeight: 1 }}>
-                    {streak >= 5 ? '🔥 ' : '✦ '}x{Math.max(streak, 1)}
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'flex-end', gap: 4, lineHeight: 1 }}>
-                    <span style={{
-                      fontFamily: 'var(--ff-d)', fontSize: 26, fontWeight: 700,
-                      color: 'var(--gold-hi)', lineHeight: 1,
-                    }}>{session.score}</span>
-                    <span style={{ fontSize: 11, color: 'var(--t3)', letterSpacing: '0.06em', lineHeight: 1 }}>pts</span>
-                  </div>
-                </div>
+            {!isLocate && (
+              <div className={`answer ${isRight ? 'is-right' : showWrongFeedback ? 'is-wrong' : ''}`}>
+                <input
+                  ref={inputRef}
+                  type="text"
+                  aria-label={question}
+                  placeholder="Type your answer"
+                  readOnly={!isPlaying || showWrongFeedback || isRight}
+                  onKeyDown={(e) => { if (e.key === 'Enter') handleSubmit(); }}
+                  enterKeyHint="go"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="words"
+                  spellCheck={false}
+                />
+                <button type="button" aria-label="Submit answer" onMouseDown={(e) => e.preventDefault()} onClick={handleSubmit}>
+                  <Icon name="submit" />
+                </button>
               </div>
+            )}
 
-              {/* Region tag (hidden for locate/flag — it gives too much away) */}
-              {currentCountry && !isLocate && !isFlag && (
-                <div style={{
-                  display: 'inline-flex', alignItems: 'center',
-                  fontSize: 11, letterSpacing: '0.10em', textTransform: 'uppercase',
-                  color: 'var(--olive)', background: 'var(--green-soft)',
-                  border: '2px solid var(--ink)', borderRadius: 10,
-                  padding: '3px 9px', marginBottom: 22, alignSelf: 'flex-start',
-                  fontFamily: 'var(--ff-u)',
-                }}>
-                  {currentCountry.region}
-                </div>
-              )}
-
-              {/* Input (locate prompts answer by clicking the map instead) */}
-              {!showFeedbackOk && !showFeedbackMiss && !isLocate && (
-                <div style={{
-                  display: 'flex', alignItems: 'center',
-                  border: showWrongFeedback
-                    ? '1px solid var(--miss)'
-                    : '2px solid var(--border-hi)',
-                  borderRadius: 10, overflow: 'hidden',
-                  background: showWrongFeedback ? 'rgba(217,43,58,0.06)' : 'var(--bg)',
-                  transition: 'border-color 0.18s, box-shadow 0.18s',
-                  boxShadow: showWrongFeedback ? 'none' : undefined,
-                  marginBottom: 13,
-                  animation: showWrongFeedback ? 'shake 0.5s ease-in-out' : undefined,
-                }}>
-                  <input
-                    ref={inputRef}
-                    type="text"
-                    onKeyDown={e => e.key === 'Enter' && handleSubmit()}
-                    disabled={!isPlaying || showWrongFeedback || promptLocked}
-                    placeholder="Type your answer…"
-                    autoComplete="off"
-                    autoCorrect="off"
-                    spellCheck={false}
-                    style={{
-                      flex: 1, padding: '13px 16px',
-                      fontFamily: 'var(--ff-u)', fontSize: 15, fontWeight: 400,
-                      color: 'var(--t1)', background: 'transparent',
-                      border: 'none', outline: 'none',
-                      opacity: (!isPlaying || showWrongFeedback || promptLocked) ? 0.6 : 1,
-                    }}
-                  />
-                  <button
-                    onClick={handleSubmit}
-                    disabled={!isPlaying || showWrongFeedback || promptLocked}
-                    style={{
-                      padding: '0 16px', height: 46,
-                      display: 'flex', alignItems: 'center', justifyContent: 'center',
-                      color: 'var(--olive)', borderLeft: '2px solid var(--border)',
-                      cursor: (!isPlaying || promptLocked) ? 'default' : 'pointer',
-                      background: 'none', opacity: (!isPlaying || promptLocked) ? 0.35 : 1,
-                      transition: 'color 0.14s',
-                    }}
-                  >
-                    <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" strokeWidth="1.6">
-                      <path d="M4,9 L14,9 M10,5 L14,9 L10,13"/>
-                    </svg>
-                  </button>
-                </div>
-              )}
-
-              {isPromptRendering && currentPrompt && (
-                <div style={{
-                  display: 'inline-flex', alignItems: 'center', gap: 8,
-                  fontSize: 11, color: 'var(--t3)', letterSpacing: '0.06em',
-                  marginBottom: 12, fontFamily: 'var(--ff-u)',
-                }}>
-                  <div className="animate-spin" style={{ width: 12, height: 12, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)' }} />
-                  <span>{globeBooted ? 'Locating next target…' : isUsStates ? 'Rendering map…' : 'Rendering globe…'}</span>
-                </div>
-              )}
-
-              {/* Correct feedback */}
-              {showFeedbackOk && (
-                <div style={{
-                  display: 'flex', alignItems: 'center', gap: 7,
-                  fontSize: 13, padding: '9px 13px', borderRadius: 10,
-                  marginBottom: 14,
-                  color: 'var(--ok-hi)', background: 'var(--green-soft)',
-                  border: '2px solid var(--ink)', fontWeight: 700,
-                }}>
-                  <svg viewBox="0 0 18 18" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path d="M3,9 L7,13 L15,5" strokeLinecap="round"/>
-                  </svg>
-                  {inputState === 'fuzzy' ? 'Close enough!' : 'Correct'}
-                  {lastPoints != null && lastPoints > 0 && (
-                    <span style={{
-                      marginLeft: 'auto',
-                      fontFamily: 'var(--ff-d)', fontSize: 18, fontWeight: 700,
-                      color: 'var(--gold-hi)', letterSpacing: '0.02em',
-                    }}>
-                      +{lastPoints}
-                    </span>
-                  )}
-                  {streak >= 2 && (
-                    <span style={{ fontWeight: 700, color: 'var(--gold-hi)', fontSize: 12 }}>
-                      ×{streak}
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {/* Wrong feedback (shows correct answer) */}
-              {showFeedbackMiss && (
-                <div style={{
-                  display: 'flex', alignItems: 'center', gap: 7,
-                  padding: '9px 13px', borderRadius: 10, marginBottom: 14,
-                  color: 'var(--miss-hi)', background: 'var(--coral-soft)',
-                  border: '2px solid var(--ink)',
-                  fontFamily: 'var(--ff-d)', fontSize: 16, fontWeight: 700,
-                }}>
-                  {wrongAnswer}
-                </div>
-              )}
-
-              {/* Hint message */}
-              {hintMsg && !showFeedbackOk && !showFeedbackMiss && (
-                <div style={{
-                  fontSize: 12, color: 'var(--t2)', letterSpacing: '0.03em',
-                  padding: '8px 0', borderTop: '2px solid var(--border)',
-                  marginBottom: 14, fontStyle: 'italic',
-                  fontFamily: 'var(--ff-u)',
-                }}>
-                  {hintMsg}
-                </div>
-              )}
-
-              {/* Did you know? — about the previous country. Hidden when the
-                  current prompt is the same country (it could give away the
-                  capital) and while answer feedback is showing. */}
-              {recentFact && recentFact.id !== currentPrompt.countryId
-                && !showFeedbackOk && !showFeedbackMiss && !showWrongFeedback && countryMap.get(recentFact.id) && (
-                <DidYouKnow
-                  key={recentFact.text}
-                  country={countryMap.get(recentFact.id)!}
-                  fact={recentFact.text}
-                  style={{ marginTop: 8 }}
-                />
-              )}
-
-              {/* Hint + Skip buttons */}
-              {isPlaying && !showFeedbackOk && !showFeedbackMiss && !showWrongFeedback && !promptLocked && (
-                <div className="game-action-row" style={{ gap: 8, marginTop: 'auto', paddingTop: 22 }}>
-                  <button
-                    onClick={handleHint}
-                    disabled={hintUsed}
-                    style={{
-                      flex: 1, padding: '10px 14px', borderRadius: 10,
-                      fontSize: 12, letterSpacing: '0.05em', fontWeight: 700,
-                      border: '2px solid var(--border-hi)', color: 'var(--t2)',
-                      background: 'var(--bg)', cursor: hintUsed ? 'default' : 'pointer',
-                      opacity: hintUsed ? 0.4 : 1, fontFamily: 'var(--ff-u)',
-                      transition: 'background 0.14s, border-color 0.14s',
-                    }}
-                  >
-                    {hintUsed ? 'Hint used' : 'Hint (−50%)'}
-                  </button>
-                  <button
-                    onClick={handleSkip}
-                    style={{
-                      flex: 1, padding: '10px 14px', borderRadius: 10,
-                      fontSize: 12, letterSpacing: '0.05em', fontWeight: 700,
-                      border: '2px solid var(--border)', color: 'var(--t3)',
-                      background: 'transparent', cursor: 'pointer',
-                      fontFamily: 'var(--ff-u)',
-                      transition: 'color 0.14s, border-color 0.14s',
-                    }}
-                  >
-                    Skip
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 10,
-              color: 'var(--t3)', fontSize: 12, letterSpacing: '0.08em',
-              marginTop: 36,
-            }}>
-              <div style={{
-                width: 6, height: 6, borderRadius: '50%',
-                background: 'var(--gold)', animation: 'blink 1s ease-in-out infinite',
-              }} />
-              <span>Locating…</span>
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* ── RIGHT PANEL — Globe ── */}
-      <div className="responsive-globe-panel" style={{
-        flex: 1, position: 'relative', overflow: 'hidden',
-        background: 'var(--s1)',
-      }}>
-        <PopBackdrop />
-        {!isUsStates && (
-        <button
-          onClick={() => setRecenterToken((value) => value + 1)}
-          title="Recenter globe"
-          style={{
-            position: 'absolute', top: 18, right: 18, zIndex: 12,
-            display: 'inline-flex', alignItems: 'center', gap: 8,
-            padding: '8px 12px', borderRadius: 999,
-            border: '2px solid var(--ink)', background: 'var(--bg)', color: 'var(--ink)', fontWeight: 800, boxShadow: 'var(--pop-shadow)', cursor: 'pointer',
-            fontFamily: 'var(--ff-u)', fontSize: 11, letterSpacing: '0.08em',
-            textTransform: 'uppercase',
-          }}
-        >
-          <svg viewBox="0 0 18 18" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.5">
-            <circle cx="9" cy="9" r="5.2" />
-            <path d="M9 1.8v2.2M9 14v2.2M1.8 9H4M14 9h2.2" />
-          </svg>
-          Recenter
-        </button>
-        )}
-        {/* Map fills the full panel — no fixed size so zoom/pan use all the space */}
-        <div style={{ position: 'absolute', inset: 0 }}>
-          {isUsStates ? (
-            <UsStatesMap
-              colorMap={colorMap}
-              currentId={mapTargetHidden ? null : (activePrompt?.countryId ?? null)}
-              focusToken={focusToken}
-              onLocateClick={mapLocateActive ? handleLocateClick : undefined}
-              recenterToken={recenterToken}
-              onReady={handleGlobeReady}
-              onTargetReady={commitRenderedPrompt}
-              promptIndex={promptIndex}
-            />
-          ) : (
-            <OrbisGlobe
-              colorMap={colorMap}
-              currentId={mapTargetHidden ? null : (activePrompt?.countryId ?? null)}
-              focusToken={focusToken}
-              freezeFocus={mapLocateActive}
-              onLocateClick={mapLocateActive ? handleLocateClick : undefined}
-              recenterToken={recenterToken}
-              onReady={handleGlobeReady}
-              onTargetReady={commitRenderedPrompt}
-              promptIndex={promptIndex}
-            />
-          )}
-        </div>
-
-        <ResultFlash trigger={flash} />
-
-        {/* Pause overlay */}
-        {isPaused && (
-          <div style={{
-            position: 'absolute', inset: 0,
-            background: 'rgba(31,26,46,0.6)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 30,
-          }}>
-            <div style={{
-              background: 'var(--s1)', borderRadius: 22, padding: '32px min(40px, 7vw)',
-              textAlign: 'center', border: '3px solid var(--ink)',
-              boxShadow: '7px 7px 0 var(--ink)',
-              width: 'min(92vw, 360px)',
-            }}>
-              <div style={{ fontSize: 36, marginBottom: 12 }}>⏸</div>
-              <h2 style={{
-                fontFamily: 'var(--ff-d)', fontSize: 24, fontWeight: 700,
-                color: 'var(--t1)', marginBottom: 20,
-              }}>Paused</h2>
-              <button
-                onClick={handleResume}
-                style={{
-                  background: 'var(--coral)', border: '2px solid var(--ink)', borderBottomWidth: 5,
-                  color: '#fff', fontSize: 16, fontWeight: 800,
-                  padding: '10px 26px 8px', borderRadius: 14,
-                  cursor: 'pointer', fontFamily: 'var(--ff-u)',
-                }}
-              >
-                ▶ Resume
+            <div className="ask-actions">
+              <p className={`verdict ${showWrongFeedback ? 'is-wrong' : lastResult && !hintMsg ? 'is-right' : ''}`} role="status">
+                {showWrongFeedback ? <strong>{wrongAnswer}</strong>
+                  : hintMsg ? hintMsg
+                  : lastResult ? <><strong>{lastResult.text}</strong> +{lastResult.points}</>
+                  : isLocate ? `${matchMedia('(pointer: coarse)').matches ? 'Tap' : 'Click'} it on the map.` : null}
+              </p>
+              <button type="button" className="btn btn-plain" onMouseDown={(e) => e.preventDefault()} onClick={handleHint} disabled={hintUsed || !isPlaying || showWrongFeedback}>
+                Hint, half points
+              </button>
+              <button type="button" className="btn btn-plain" onMouseDown={(e) => e.preventDefault()} onClick={handleSkip} disabled={!isPlaying || showWrongFeedback}>
+                Skip
               </button>
             </div>
-          </div>
+          </>
+        ) : (
+          <div className="flex items-center gap-3 pb-3 muted"><span className="spinner" /> Getting the map ready</div>
         )}
+      </Stage>
 
-        <div style={{
-          position: 'absolute', bottom: 14, left: '50%', transform: 'translateX(-50%)', background: 'var(--bg)', border: '2px solid var(--ink)', borderRadius: 999, padding: '4px 14px', boxShadow: 'var(--pop-shadow)',
-          fontSize: 11, letterSpacing: '0.1em', textTransform: 'uppercase',
-          color: 'var(--ink)', fontWeight: 800, pointerEvents: 'none',
-          fontFamily: 'var(--ff-u)',
-        }}>
-          {isLocate
-            ? `Click the ${placeNoun} to answer`
-            : isUsStates ? 'Identify the highlighted state' : 'Drag to rotate · Scroll to zoom'}
+      {isPaused && (
+        <div className="overlay" role="dialog" aria-modal="true" aria-label="Paused">
+          <div className="panel flex flex-col gap-4">
+            <h2 className="text-3xl">Paused</h2>
+            <p>{formatTime(timeRemaining)} left on the clock.</p>
+            <button type="button" className="btn btn-primary btn-lg" onClick={handleResume} autoFocus>Resume</button>
+          </div>
         </div>
-      </div>
+      )}
 
       {session.phase === 'gameover' && (
         <GameOverModal
           session={session}
           isNewBest={isNewBest}
-          onPlayAgain={handleReset}
+          missed={[...new Set([...session.wrong, ...session.skipped].map((key) => key.split(':')[0]))]
+            .map((id) => countryMap.get(id)?.name).filter((n): n is string => Boolean(n))}
           onPractice={onPractice}
           onViewProgress={onViewProgress}
           onViewLeaderboard={onViewLeaderboard}
+          onPlayAgain={onPlayAgain}
           onReturnToMenu={onBackToMenu}
           user={user}
         />
       )}
-    </div>
-  );
-}
-
-function TimerRing({ timeRemaining, totalSeconds }: { timeRemaining: number; totalSeconds: number }) {
-  const pct      = totalSeconds > 0 ? timeRemaining / totalSeconds : 0;
-  const radius   = 14;
-  const circ     = 2 * Math.PI * radius;
-  const dash     = circ * pct;
-  const isLow    = timeRemaining <= 30;
-  const isCrit   = timeRemaining <= 10;
-  const color    = isCrit ? '#ff4b52' : isLow ? '#ff9a1f' : '#2fcf6b';
-
-  return (
-    <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-      <svg width="36" height="36" style={{ transform: 'rotate(-90deg)' }}>
-        <circle cx="18" cy="18" r={radius} fill="none" stroke="var(--border)" strokeWidth="2.5" />
-        <circle
-          cx="18" cy="18" r={radius}
-          fill="none"
-          stroke={color}
-          strokeWidth="2.5"
-          strokeDasharray={`${dash} ${circ}`}
-          strokeLinecap="round"
-          style={{ transition: 'stroke-dasharray 1s linear, stroke 0.5s' }}
-        />
-      </svg>
-      <span style={{
-        fontFamily: 'var(--ff-d)', fontWeight: 700, fontSize: 15,
-        color: isCrit ? 'var(--miss)' : isLow ? 'var(--gold)' : 'var(--t2)',
-        letterSpacing: '0.02em', minWidth: '2.8rem',
-      }}>
-        {formatTime(timeRemaining)}
-      </span>
-    </div>
+    </>
   );
 }

@@ -66,14 +66,14 @@ export function ConfusionGraph({ confusions, maxNodes = 12 }: ConfusionGraphProp
 
   return (
     <div style={{
-      background: 'var(--bg)', borderRadius: 10, border: '2px solid var(--border)',
+      background: 'var(--bg)', borderRadius: 10, border: '1px solid var(--border)',
       padding: '16px 18px 8px', marginBottom: 32,
     }}>
-      <div style={{ fontFamily: 'var(--ff-d)', fontSize: 16, color: 'var(--t1)', marginBottom: 2 }}>
+      <div style={{ fontFamily: 'var(--ff-d)', fontSize: 18, color: 'var(--t1)', marginBottom: 2 }}>
         Your confusion map
       </div>
-      <div style={{ fontSize: 11, color: 'var(--t3)', fontFamily: 'var(--ff-u)', marginBottom: 8 }}>
-        Thicker links join the places you mix up most — tap a node to isolate it.
+      <div style={{ fontSize: 15, color: 'var(--t3)', fontFamily: 'var(--ff-u)', marginBottom: 8 }}>
+        Thicker links join the places you mix up most. Tap one to isolate it.
       </div>
       <svg viewBox="0 0 520 430" width="100%" style={{ display: 'block', overflow: 'visible' }}>
         {links.map((l, i) => {
@@ -114,10 +114,10 @@ export function ConfusionGraph({ confusions, maxNodes = 12 }: ConfusionGraphProp
               onClick={() => setHover(h => (h === n.id ? null : n.id))}
             >
               <circle cx={n.x} cy={n.y} r={r}
-                fill={hover === n.id ? 'var(--gold-hi)' : 'var(--olive)'}
+                fill="var(--ink)"
                 stroke="var(--bg)" strokeWidth={1.5} />
               <text x={lx} y={ly} textAnchor={anchor} dominantBaseline="middle"
-                fontSize={11} fontFamily="var(--ff-u)"
+                fontSize={14} fontFamily="var(--ff-u)"
                 fill={hover === n.id ? 'var(--t1)' : 'var(--t2)'}>
                 {n.name}
               </text>

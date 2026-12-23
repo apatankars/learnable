@@ -1,173 +1,85 @@
-import type { GameSettings, Topic } from '../../types';
+import type { ReactNode } from 'react';
+import type { AnswerFormat, GameSettings, Topic } from '../../types';
 import { getRegions } from '../../lib/dataset';
+import { Segmented } from '../ui/Segmented';
 
 interface SettingsPanelProps {
   settings: GameSettings;
   onChange: (s: GameSettings) => void;
 }
 
+function Group({ title, note, children }: { title: string; note?: string; children: ReactNode }) {
+  return (
+    <div>
+      <h3 className="mb-2 text-lg">{title}</h3>
+      {children}
+      {note && <p className="mt-1.5 text-[15px] muted">{note}</p>}
+    </div>
+  );
+}
+
 export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
-  function update(patch: Partial<GameSettings>) {
-    onChange({ ...settings, ...patch });
-  }
-
+  const update = (patch: Partial<GameSettings>) => onChange({ ...settings, ...patch });
   const topic: Topic = settings.topic ?? 'world';
-  const isUsStates = topic === 'us-states';
-  const REGIONS = getRegions(topic);
-  const placeLabel = isUsStates ? 'state' : 'country';
+  const isUs = topic === 'us-states';
+  const { mode, regionFilter } = settings;
 
-  const promptSetting =
-    settings.mode === 'versus'
-      ? settings.versusPrompts || 'both'
-      : settings.practicePrompts || 'both';
-
-  function toggleRegion(r: string) {
-    const current = settings.regionFilter;
-    const next = current.includes(r) ? current.filter(x => x !== r) : [...current, r];
-    update({ regionFilter: next });
-  }
-
-  const TIME_OPTIONS = [
-    { label: '⚡ Blitz', sub: '1 min', seconds: 60, noLimit: false },
-    { label: '⏱ Standard', sub: '5 min', seconds: 300, noLimit: false },
-    { label: '∞ Infinite', sub: 'no limit', seconds: 300, noLimit: true },
-  ] as const;
+  const time = settings.noTimeLimit ? 'none' : settings.timeLimitSeconds === 60 ? 'blitz' : 'standard';
+  const formats: { id: AnswerFormat | 'mixed'; label: string }[] = [
+    { id: 'typed', label: 'Type it' },
+    { id: 'locate', label: 'Find it' },
+    ...(isUs ? [] : [{ id: 'flag' as const, label: 'Flags' }]),
+    { id: 'mixed', label: 'Mixed' },
+  ];
+  const picksPrompts = mode === 'practice' || mode === 'learn' || mode === 'versus';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 20, fontFamily: 'var(--ff-u)' }}>
-      {/* Time limit */}
-      <div>
-        <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--t3)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8 }}>Time Limit</div>
-        <div className="settings-option-row" style={{ gap: 8 }}>
-          {TIME_OPTIONS.map(opt => {
-            const active = opt.noLimit
-              ? settings.noTimeLimit
-              : !settings.noTimeLimit && settings.timeLimitSeconds === opt.seconds;
-            return (
-              <button
-                key={opt.label}
-                onClick={() => update({ timeLimitSeconds: opt.seconds, noTimeLimit: opt.noLimit })}
-                style={{
-                  flex: 1, padding: '10px 8px', borderRadius: 10, border: '2px solid var(--ink)',
-                  background: active ? 'var(--sun)' : 'var(--bg)', color: 'var(--ink)',
-                  fontSize: 13, fontWeight: 700, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2,
-                  cursor: 'pointer', transition: 'all 0.14s'
-                }}
-              >
-                <span>{opt.label}</span>
-                <span style={{ fontSize: 11, color: 'var(--t2)', fontWeight: 400 }}>{opt.sub}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+    <div className="flex flex-col gap-5">
+      {mode !== 'review' && (
+        <Group title="Time">
+          <Segmented
+            label="Time"
+            options={[{ id: 'blitz', label: '1 minute' }, { id: 'standard', label: '5 minutes' }, { id: 'none', label: 'No limit' }]}
+            value={time}
+            onChange={(id) => update({ timeLimitSeconds: id === 'blitz' ? 60 : 300, noTimeLimit: id === 'none' })}
+          />
+        </Group>
+      )}
 
-      {/* Region filter */}
-      <div>
-        <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--t3)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8 }}>Regions</div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
-          <button
-            onClick={() => update({ regionFilter: [] })}
-            style={{
-              padding: '6px 12px', borderRadius: 16, fontSize: 13, border: '2px solid var(--ink)',
-              background: settings.regionFilter.length === 0 ? 'var(--sun)' : 'var(--bg)', color: 'var(--ink)',
-              cursor: 'pointer', transition: 'all 0.14s'
-            }}
-          >
-            🌍 All
-          </button>
-          {REGIONS.map(r => (
+      {/* Not for versus (no locate there) or learn (its tests are typed). */}
+      {mode !== 'versus' && mode !== 'learn' && (
+        <Group title="Answer by" note={settings.answerFormats && settings.answerFormats !== 'typed' ? 'Capitals are always typed.' : undefined}>
+          <Segmented label="Answer by" options={formats} value={settings.answerFormats ?? 'typed'} onChange={(id) => update({ answerFormats: id })} />
+        </Group>
+      )}
+
+      {picksPrompts && (
+        <Group title="Ask about">
+          <Segmented
+            label="Ask about"
+            options={[{ id: 'both', label: 'Both' }, { id: 'country', label: isUs ? 'States' : 'Countries' }, { id: 'capital', label: 'Capitals' }]}
+            value={(mode === 'versus' ? settings.versusPrompts : settings.practicePrompts) ?? 'both'}
+            onChange={(id) => update(mode === 'versus' ? { versusPrompts: id } : { practicePrompts: id })}
+          />
+        </Group>
+      )}
+
+      <Group title="Regions">
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className="chip" aria-pressed={regionFilter.length === 0} onClick={() => update({ regionFilter: [] })}>All</button>
+          {getRegions(topic).map((r) => (
             <button
               key={r}
-              onClick={() => toggleRegion(r)}
-              style={{
-                padding: '6px 12px', borderRadius: 16, fontSize: 13, border: '2px solid var(--ink)',
-                background: settings.regionFilter.includes(r) ? 'var(--sun)' : 'var(--bg)', color: 'var(--ink)',
-                cursor: 'pointer', transition: 'all 0.14s'
-              }}
+              type="button"
+              className="chip"
+              aria-pressed={regionFilter.includes(r)}
+              onClick={() => update({ regionFilter: regionFilter.includes(r) ? regionFilter.filter((x) => x !== r) : [...regionFilter, r] })}
             >
               {r}
             </button>
           ))}
         </div>
-      </div>
-
-      {/* Include territories — world only (all US states are independent) */}
-      {!isUsStates && (
-        <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', userSelect: 'none' }}>
-          <input
-            type="checkbox"
-            checked={settings.includeDependent}
-            onChange={e => update({ includeDependent: e.target.checked })}
-            style={{ width: 16, height: 16, accentColor: 'var(--olive)' }}
-          />
-          <span style={{ fontSize: 13, color: 'var(--t2)' }}>Include dependent territories</span>
-        </label>
-      )}
-
-      {/* Answer format — typed, click-the-map, or a mix. Not for versus (no
-          locate UI there) or learn (teach→test flow is typed for now). */}
-      {settings.mode !== 'versus' && settings.mode !== 'learn' && (
-        <div style={{ paddingTop: 8, borderTop: '2px solid var(--border)' }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--t3)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8 }}>
-            Answer By
-          </div>
-          <div className="settings-option-row" style={{ gap: 8 }}>
-            {([
-              { id: 'typed' as const, label: '⌨️ Typing', sub: 'type the name' },
-              { id: 'locate' as const, label: '📍 Finding', sub: `click the ${placeLabel}` },
-              ...(!isUsStates ? [{ id: 'flag' as const, label: '🚩 Flags', sub: 'name the flag' }] : []),
-              { id: 'mixed' as const, label: '🔀 Mixed', sub: 'a bit of each' },
-            ]).map(opt => {
-              const active = (settings.answerFormats ?? 'typed') === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  onClick={() => update({ answerFormats: opt.id })}
-                  style={{
-                    flex: 1, padding: '10px 8px', borderRadius: 10, border: '2px solid var(--ink)',
-                    background: active ? 'var(--sun)' : 'var(--bg)', color: 'var(--ink)',
-                    fontSize: 13, fontWeight: 700, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2,
-                    cursor: 'pointer', transition: 'all 0.14s'
-                  }}
-                >
-                  <span>{opt.label}</span>
-                  <span style={{ fontSize: 11, color: 'var(--t2)', fontWeight: 400 }}>{opt.sub}</span>
-                </button>
-              );
-            })}
-          </div>
-          <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 6, lineHeight: 1.5 }}>
-            Finding applies to {placeLabel} prompts — capitals are always typed.
-          </div>
-        </div>
-      )}
-
-      {/* Prompt selection */}
-      {(settings.mode === 'practice' || settings.mode === 'learn' || settings.mode === 'versus') && (
-        <div style={{ paddingTop: 8, borderTop: '2px solid var(--border)' }}>
-          <div style={{ fontSize: 11, fontWeight: 700, color: 'var(--t3)', textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 8 }}>
-            {settings.mode === 'versus' ? 'Versus Prompts' : 'Learn Content'}
-          </div>
-          <div className="settings-option-row" style={{ gap: 8 }}>
-            {(['both', 'country', 'capital'] as const).map(p => (
-              <button
-                key={p}
-                onClick={() => update(settings.mode === 'versus' ? { versusPrompts: p } : { practicePrompts: p })}
-                style={{
-                  flex: 1, padding: '8px', borderRadius: 10, fontSize: 13, textTransform: 'capitalize',
-                  border: '2px solid var(--ink)',
-                  background: promptSetting === p ? 'var(--sun)' : 'var(--bg)',
-                  color: 'var(--ink)',
-                  cursor: 'pointer', transition: 'all 0.14s'
-                }}
-              >
-                {p === 'country' ? placeLabel : p}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
+      </Group>
     </div>
   );
 }

@@ -4,7 +4,7 @@ const config: CapacitorConfig = {
   appId: 'com.learnable.orbis',
   appName: 'Orbis',
   webDir: 'dist',
-  backgroundColor: '#fff3dc',
+  backgroundColor: '#1b5270',
   ios: {
     contentInset: 'never',
   },
@@ -16,7 +16,7 @@ const config: CapacitorConfig = {
     },
     SplashScreen: {
       launchShowDuration: 800,
-      backgroundColor: '#fff3dc',
+      backgroundColor: '#1b5270',
       showSpinner: false,
     },
   },

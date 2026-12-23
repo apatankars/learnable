@@ -12,7 +12,6 @@ import {
   loadVersusGameViewModule,
   loadVersusLobbyModule,
   warmAppViews,
-  warmGameplayAssets,
 } from './lib/preload';
 import type { GameSettings } from './types';
 
@@ -78,8 +77,8 @@ function scheduleIdleWork(task: () => void): () => void {
 
 function FullscreenFallback({ label }: { label: string }) {
   return (
-    <div style={{ height: 'var(--app-height)', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)' }}>
-      <div style={{ color: 'var(--t3)', fontFamily: 'var(--ff-u)', fontSize: 13 }}>{label}</div>
+    <div style={{ height: 'var(--app-height)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff' }}>
+      <div>{label}</div>
     </div>
   );
 }
@@ -95,7 +94,7 @@ export default function App() {
 
   const navigateTo = useCallback((newView: View) => {
     setFadedIn(false);
-    setTimeout(() => { setView(newView); setFadedIn(true); }, 320);
+    setTimeout(() => { setView(newView); setFadedIn(true); }, 160);
   }, []);
 
   const { user, loading: authLoading, signIn, signUp, signOut } = useAuth();
@@ -110,7 +109,6 @@ export default function App() {
 
     return scheduleIdleWork(() => {
       void warmAppViews();
-      void warmGameplayAssets();
     });
   }, [view]);
 
@@ -141,7 +139,6 @@ export default function App() {
       settings = { ...settings, noTimeLimit: true };
     }
     void loadGameViewModule();
-    void warmGameplayAssets();
     saveSettings(settings);
     startTransition(() => {
       setActiveSettings(settings);
@@ -151,12 +148,11 @@ export default function App() {
     setTimeout(() => {
       startTransition(() => setView('game'));
       setFadedIn(true);
-    }, 320);
+    }, 160);
   }, [navigateTo, user, versusEmoji, versusHook]);
 
   const handlePractice = useCallback(() => {
     void loadGameViewModule();
-    void warmGameplayAssets();
     const practiceSettings: GameSettings = {
       ...activeSettings,
       mode: 'practice',
@@ -171,19 +167,19 @@ export default function App() {
     setTimeout(() => {
       startTransition(() => setView('game'));
       setFadedIn(true);
-    }, 320);
+    }, 160);
   }, [activeSettings]);
 
   if (authLoading) {
     return (
-      <div style={{ height: 'var(--app-height)', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)' }}>
-        <div style={{ color: 'var(--t3)', fontFamily: 'var(--ff-u)', fontSize: 13 }}>Loading…</div>
+      <div style={{ height: 'var(--app-height)', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff' }}>
+        <div>Loading…</div>
       </div>
     );
   }
 
   return (
-    <div className="h-full w-full" style={{ opacity: fadedIn ? 1 : 0, transition: 'opacity 0.32s ease' }}>
+    <div className="h-full w-full" style={{ opacity: fadedIn ? 1 : 0, transition: 'opacity 0.16s ease' }}>
       {view === 'home' && (
         <HomeScreen
           defaultSettings={activeSettings}
@@ -217,6 +213,7 @@ export default function App() {
             globalStats={progress.globalStats}
             personalBests={personalBests}
             onBackToMenu={() => navigateTo('home')}
+            onPlayAgain={() => handleStart(activeSettings)}
             onViewProgress={() => navigateTo('account')}
             onViewLeaderboard={() => navigateTo('leaderboard')}
             onPractice={handlePractice}
@@ -280,21 +277,20 @@ export default function App() {
                   const settings = versusHook.lobbyState!.settings!;
                   const queue = buildQueue(settings);
                   void loadVersusGameViewModule();
-                  void warmGameplayAssets();
                   versusHook.startGame(queue, settings);
                 }}
                 onLeave={() => { versusHook.leaveLobby(); navigateTo('home'); }}
               />
             )
           ) : versusHook.error ? (
-            <div style={{ height: 'var(--app-height)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', color: 'var(--miss-hi)', fontFamily: 'var(--ff-u)' }}>
-              <div style={{ marginBottom: 16, fontSize: 16 }}>{versusHook.error}</div>
-              <button onClick={() => { versusHook.leaveLobby(); navigateTo('home'); }} style={{ padding: '8px 16px', borderRadius: 10, border: '2px solid var(--border)', background: 'var(--s1)', color: 'var(--t2)', cursor: 'pointer' }}>Back to Home</button>
+            <div style={{ height: 'var(--app-height)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 16, padding: 24, textAlign: 'center', color: '#fff' }}>
+              <div>{versusHook.error}</div>
+              <button onClick={() => { versusHook.leaveLobby(); navigateTo('home'); }} className="btn">Back to menu</button>
             </div>
           ) : (
-            <div style={{ height: 'var(--app-height)', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--bg)', color: 'var(--t3)', fontFamily: 'var(--ff-u)' }}>
-              <div className="animate-spin" style={{ width: 18, height: 18, borderRadius: '50%', border: '1.5px solid var(--border-hi)', borderTopColor: 'var(--olive)', marginRight: 10 }} />
-              Connecting to lobby...
+            <div style={{ height: 'var(--app-height)', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, color: '#fff' }}>
+              <span className="spinner" />
+              Connecting to the lobby
             </div>
           )}
         </Suspense>
