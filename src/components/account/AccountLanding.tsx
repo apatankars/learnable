@@ -1,29 +1,19 @@
-import { useState, useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { User } from '@supabase/supabase-js';
-import type { CountryProgress, GlobalStats, GameMode, ConfusionEdge, ComissPair, SrsCard } from '../../types';
-import { getMastery } from '../../lib/progressStorage';
-import { topConfusionPairs, topComissPairs } from '../../lib/adaptive';
-import { dueCounts } from '../../lib/srs';
-import countriesData from '../../data/countries.json';
-import type { CountryEntry } from '../../types';
-import { ProgressMap } from '../progress/ProgressMap';
+import type {
+  AnswerEvent, ComissPair, ConfusionEdge, CountryProgress, GameMode, GlobalStats, PromptType, SrsCard, Topic,
+} from '../../types';
+import { topComissPairs, topConfusionPairs } from '../../lib/adaptive';
+import { getDataset } from '../../lib/dataset';
+import { countStages, forecast, groupAnswers, projection, stageOf, stuckOverTime } from '../../lib/insights';
+import type { AnswerGroup, Stage } from '../../lib/insights';
+import { isSpacedRecall, memoryStrength, recallByGap, retrievability, srsKey, whenDue } from '../../lib/srs';
+import { ColumnChart, TrendChart } from '../progress/Charts';
 import { ConfusionGraph } from '../progress/ConfusionGraph';
+import { ProgressMap } from '../progress/ProgressMap';
 import { PageHeader } from '../ui/PageHeader';
 import { Segmented } from '../ui/Segmented';
-
-const countries = countriesData as CountryEntry[];
-const TAB_LABELS = { all: 'All', needs_improvement: 'Needs work', killing_it: 'Going well' } as const;
-const nameById = new Map(countries.map(c => [c.id, c.name]));
-
-const MODE_META: { id: GameMode; label: string; blurb: string }[] = [
-  { id: 'country', label: 'Countries', blurb: 'Name the nation' },
-  { id: 'capital', label: 'Capitals', blurb: 'Name the capital' },
-  { id: 'both', label: 'Both', blurb: 'Countries & capitals' },
-  { id: 'practice', label: 'Practice', blurb: 'Focus weak spots' },
-  { id: 'learn', label: 'Learn', blurb: 'Spaced repetition' },
-  { id: 'versus', label: 'Versus', blurb: 'Multiplayer duels' },
-];
 
 interface AccountLandingProps {
   user: User | null;
@@ -32,323 +22,272 @@ interface AccountLandingProps {
   personalBests: Record<string, number>;
   confusions: ConfusionEdge[];
   comiss: ComissPair[];
-  srs?: Record<string, SrsCard>;
+  srs: Record<string, SrsCard>;
+  answers: AnswerEvent[];
   onBack: () => void;
   onReset: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
 }
 
+const STAGES: { id: Stage; label: string; note: string; color: string }[] = [
+  { id: 'solid', label: 'Solid', note: 'should last three weeks or more', color: '#1f7a4a' },
+  { id: 'holding', label: 'Holding', note: 'should last a week or more', color: '#5fae7b' },
+  { id: 'fading', label: 'Fading', note: 'known, but overdue a look', color: '#b5562f' },
+  { id: 'learning', label: 'Learning', note: 'not proven over a week yet', color: '#e2a33a' },
+  { id: 'unseen', label: 'Not met', note: 'still to come', color: '#d5e2e7' },
+];
+
+const MODES: { id: GameMode; label: string }[] = [
+  { id: 'daily', label: 'Today' },
+  { id: 'mistakes', label: 'Fix mistakes' },
+  { id: 'check', label: 'Memory check' },
+  { id: 'country', label: 'Places quiz' },
+  { id: 'capital', label: 'Capitals quiz' },
+  { id: 'both', label: 'Both quiz' },
+  { id: 'versus', label: 'Versus' },
+];
+
+const QUESTIONS: { id: string; label: string }[] = [
+  { id: 'country:typed', label: 'Name the place' },
+  { id: 'country:locate', label: 'Find it on the map' },
+  { id: 'country:flag', label: 'Name the flag' },
+  { id: 'capital:typed', label: 'Name the capital' },
+  { id: 'capital:reverse', label: 'Match the capital to its place' },
+];
+
+type Ask = 'both' | PromptType;
+type ListTab = 'risk' | 'all';
+
+const percent = (part: number, whole: number) => `${Math.round((part / whole) * 100)}%`;
+
 export function AccountLanding({
-  user, progress, globalStats, personalBests, confusions, comiss, srs = {}, onBack, onReset, onSignIn, onSignOut,
+  user, progress, globalStats, personalBests, confusions, comiss, srs, answers, onBack, onReset, onSignIn, onSignOut,
 }: AccountLandingProps) {
-  const [activeTab, setActiveTab] = useState<'all' | 'needs_improvement' | 'killing_it'>('all');
+  const [topic, setTopic] = useState<Topic>('world');
+  const [ask, setAsk] = useState<Ask>('both');
+  const [breakdown, setBreakdown] = useState<'mode' | 'question'>('mode');
+  const [tab, setTab] = useState<ListTab>('risk');
 
-  const studied = useMemo(
-    () => countries.filter(c => {
-      const p = progress[c.id];
-      return p && (p.countryAttempts + p.capitalAttempts) > 0;
-    }),
-    [progress],
-  );
+  const { entries, byId } = getDataset(topic);
+  const isUs = topic === 'us-states';
+  const places = isUs ? 'states' : 'countries';
+  const types = useMemo<PromptType[]>(() => (ask === 'both' ? ['country', 'capital'] : [ask]), [ask]);
+  const what = ask === 'capital' ? 'capitals' : ask === 'country' ? places : `${places} and capitals`;
 
-  const withMastery = useMemo(() => {
-    return studied.map(c => {
-      const p = progress[c.id];
-      const cm = getMastery(p, 'country');
-      const km = getMastery(p, 'capital');
-      const avg = (cm + km) / 2;
-      return { country: c, progress: p, cm, km, avg };
-    });
-  }, [studied, progress]);
-
-  const masteryMap = useMemo(() => {
-    const map: Record<string, number> = {};
-    for (const { country, avg } of withMastery) map[country.id] = avg;
-    return map;
-  }, [withMastery]);
-
-  // Lifetime accuracy across every attempt
-  const accuracy = useMemo(() => {
-    let correct = 0;
+  // Everything below is scoped to the chosen map and question.
+  const scope = useMemo(() => {
+    const inScope = (id: string, type: PromptType) => byId.has(id) && types.includes(type);
+    const cards = Object.values(srs).filter((c) => inScope(c.itemId, c.promptType));
+    const log = answers.filter((e) => inScope(e.itemId, e.promptType));
+    const spaced = log.filter(isSpacedRecall).map((e) => ({ elapsedDays: e.elapsedDays, correct: e.correct && !e.hintUsed }));
+    const total = entries.length * types.length;
+    const history = stuckOverTime(log, cards);
     let attempts = 0;
     for (const p of Object.values(progress)) {
-      correct += p.countryCorrect + p.capitalCorrect;
-      attempts += p.countryAttempts + p.capitalAttempts;
+      if (!byId.has(p.countryId)) continue;
+      if (types.includes('country')) attempts += p.countryAttempts;
+      if (types.includes('capital')) attempts += p.capitalAttempts;
     }
-    return attempts > 0 ? correct / attempts : null;
-  }, [progress]);
+    return {
+      cards, log, spaced, total, history, attempts,
+      byGap: recallByGap(spaced),
+      due: forecast(cards),
+      pace: projection(history, total),
+      rightNow: cards.reduce((sum, c) => sum + retrievability(c), 0),
+      modes: groupAnswers(log, (e) => e.mode),
+      questions: groupAnswers(log, (e) => `${e.promptType}:${e.format}`),
+    };
+  }, [srs, answers, progress, entries, byId, types]);
 
-  const avgScore = globalStats.totalSessions > 0
-    ? Math.round(globalStats.totalScore / globalStats.totalSessions)
-    : 0;
-
-  const bestForMode = useMemo(() => {
-    // Highest personal-best across that mode's time variants (key = `${mode}_${timeMode}`)
+  const strengthMap = useMemo(() => {
     const map: Record<string, number> = {};
-    for (const [key, score] of Object.entries(personalBests)) {
-      const mode = key.split('_')[0];
-      map[mode] = Math.max(map[mode] ?? 0, score);
+    for (const c of entries) {
+      const cards = types.map((t) => srs[srsKey(c.id, t)]).filter(Boolean);
+      if (cards.length) map[c.id] = cards.reduce((sum, card) => sum + memoryStrength(card), 0) / cards.length;
     }
     return map;
-  }, [personalBests]);
+  }, [srs, entries, types]);
 
-  const filteredCountries = useMemo(() => {
-    if (activeTab === 'needs_improvement') {
-      return withMastery.filter(x => x.avg < 0.6).sort((a, b) => a.avg - b.avg);
-    }
-    if (activeTab === 'killing_it') {
-      return withMastery.filter(x => x.avg >= 0.6).sort((a, b) => b.avg - a.avg);
-    }
-    return [...withMastery].sort((a, b) => a.country.name.localeCompare(b.country.name));
-  }, [withMastery, activeTab]);
+  const list = useMemo(() => {
+    const rows = scope.cards.map((card) => ({ card, place: byId.get(card.itemId)! }));
+    return tab === 'risk'
+      ? rows.sort((a, b) => retrievability(a.card) - retrievability(b.card)).slice(0, 12)
+      : rows.sort((a, b) => a.place.name.localeCompare(b.place.name) || b.card.promptType.localeCompare(a.card.promptType));
+  }, [scope.cards, tab, byId]);
 
-  // ── Adaptive insights ──
-  const mixedUp = useMemo(() => topConfusionPairs(confusions, 8), [confusions]);
-  const oftenMissed = useMemo(() => topComissPairs(comiss, 8), [comiss]);
-  const hardestForYou = useMemo(() => {
-    return withMastery
-      .map(({ country, progress: p }) => {
-        const ratings: number[] = [];
-        if (p.countryAttempts > 0) ratings.push(p.countryRating);
-        if (p.capitalAttempts > 0) ratings.push(p.capitalRating);
-        return { country, rating: ratings.length ? Math.max(...ratings) : 0 };
-      })
-      .filter(x => x.rating > 0)
-      .sort((a, b) => b.rating - a.rating)
-      .slice(0, 8);
-  }, [withMastery]);
-  const srsCards = useMemo(() => Object.values(srs), [srs]);
-  const reviewForecast = useMemo(() => dueCounts(srsCards), [srsCards]);
-  const hasInsights = mixedUp.length > 0 || oftenMissed.length > 0 || hardestForYou.length > 0
-    || srsCards.length > 0;
+  const mixups = useMemo(
+    () => confusions.filter((e) => byId.has(e.shownId) && byId.has(e.answeredId) && types.includes(e.promptType)),
+    [confusions, byId, types],
+  );
+  const pairs = useMemo(() => topConfusionPairs(mixups, 8), [mixups]);
+  const together = useMemo(() => topComissPairs(comiss.filter((p) => byId.has(p.aId) && byId.has(p.bId)), 8), [comiss, byId]);
 
-  function masteryColor(m: number): string {
-    if (m >= 0.6) return '#5fae7b';
-    if (m >= 0.3) return '#e2a33a';
-    return '#b5562f';
+  const recalled = scope.spaced.filter((e) => e.correct).length;
+  const nameOf = (id: string) => byId.get(id)?.name ?? id;
+  const hasCards = scope.cards.length > 0;
+
+  function bestFor(mode: string): string {
+    if (mode === 'versus') return globalStats.versusWins + globalStats.versusLosses === 0 ? '' : `${globalStats.versusWins} won, ${globalStats.versusLosses} lost`;
+    const best = Math.max(0, globalStats.modeStats[mode]?.bestScore ?? 0,
+      ...Object.entries(personalBests).filter(([key]) => key.startsWith(`${mode}_`)).map(([, score]) => score));
+    return best > 0 ? `${best.toLocaleString()} pts` : '';
   }
-
-  const initials = user?.email?.slice(0, 2).toUpperCase() ?? '🌍';
-  const memberSince = user?.created_at
-    ? new Date(user.created_at).toLocaleDateString(undefined, { year: 'numeric', month: 'long' })
-    : null;
-
-  const hasData = globalStats.totalSessions > 0 || studied.length > 0;
 
   return (
     <div className="page">
       <PageHeader title="Your progress" onBack={onBack}>
-        {studied.length > 0 && <button type="button" className="btn btn-plain" onClick={onReset}>Reset</button>}
+        {Object.keys(srs).length > 0 && <button type="button" className="btn btn-plain" onClick={onReset}>Reset</button>}
       </PageHeader>
 
-      <div style={{ flex: 1, padding: '32px clamp(16px, 4vw, 24px)', maxWidth: 840, margin: '0 auto', width: '100%' }}>
-        {/* Account details */}
-        <div style={{
-          background: 'var(--s1)', borderRadius: 10, border: '1px solid var(--border)',
-          padding: '20px 22px', display: 'flex', alignItems: 'center', gap: 18, marginBottom: 32,
-        }}>
-          <div style={{
-            width: 56, height: 56, borderRadius: '50%', background: 'var(--ink)', color: '#fff',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            fontFamily: 'var(--ff-u)', fontWeight: 700, fontSize: 21, flexShrink: 0,
-          }}>
-            {initials}
-          </div>
-          <div style={{ flex: 1, minWidth: 0 }}>
-            {user ? (
-              <>
-                <div style={{ fontFamily: 'var(--ff-u)', fontWeight: 700, fontSize: 18, color: 'var(--t1)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  {user.email}
-                </div>
-                <div style={{ fontSize: 15, color: 'var(--t3)', fontFamily: 'var(--ff-u)', marginTop: 2 }}>
-                  {memberSince ? `Member since ${memberSince}` : 'Signed in'}
-                </div>
-              </>
-            ) : (
-              <>
-                <div style={{ fontFamily: 'var(--ff-u)', fontWeight: 700, fontSize: 18, color: 'var(--t1)' }}>
-                  Guest
-                </div>
-                <div style={{ fontSize: 15, color: 'var(--t3)', fontFamily: 'var(--ff-u)', marginTop: 2 }}>
-                  Sign in to save your progress across devices.
-                </div>
-              </>
-            )}
-          </div>
-          <button
-            onClick={user ? onSignOut : onSignIn}
-            style={{
-              padding: '9px 16px', borderRadius: 10, fontFamily: 'var(--ff-u)', fontSize: 16, fontWeight: 700,
-              border: '1.5px solid var(--border-hi)', cursor: 'pointer', whiteSpace: 'nowrap',
-              color: user ? 'var(--miss)' : 'var(--ink)',
-              background: 'var(--bg)',
-            }}
-          >
-            {user ? 'Sign out' : 'Sign in'}
-          </button>
+      <div className="report">
+        <div className="report-who">
+          <p>
+            {user ? <strong>{user.email}</strong> : <><strong>Guest.</strong> Your progress is kept on this device. Sign in to have it everywhere.</>}
+          </p>
+          <button type="button" className="btn" onClick={user ? onSignOut : onSignIn}>{user ? 'Sign out' : 'Sign in'}</button>
         </div>
 
-        {/* Lifetime stats */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: 12, marginBottom: 24 }}>
-          <StatCard label="Sessions" value={String(globalStats.totalSessions)} />
-          <StatCard label="Best score" value={globalStats.bestScore.toLocaleString()} />
-          <StatCard label="Average score" value={avgScore.toLocaleString()} />
-          <StatCard label="Longest run" value={String(globalStats.bestStreak)} />
-          <StatCard label="Days played" value={String(globalStats.daysPlayed.length)} />
-          <StatCard label="Countries studied" value={String(studied.length)} />
-          <StatCard label="Accuracy" value={accuracy !== null ? `${Math.round(accuracy * 100)}%` : 'None yet'} />
-          <StatCard label="Versus won / lost" value={`${globalStats.versusWins} / ${globalStats.versusLosses}`} />
+        <div className="report-filters">
+          <Segmented label="Map" options={[{ id: 'world', label: 'World' }, { id: 'us-states', label: 'US states' }]} value={topic} onChange={setTopic} />
+          <Segmented
+            label="Show"
+            options={[{ id: 'both', label: 'Both' }, { id: 'country', label: isUs ? 'States' : 'Countries' }, { id: 'capital', label: 'Capitals' }]}
+            value={ask}
+            onChange={setAsk}
+          />
         </div>
 
-
-        {/* Game-mode breakdown */}
-        <h2 style={{ fontFamily: 'var(--ff-d)', fontWeight: 700, fontSize: 21, color: 'var(--t1)', marginBottom: 14 }}>
-          By mode
-        </h2>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))', gap: 12, marginBottom: 32 }}>
-          {MODE_META.map(({ id, label, blurb }) => {
-            const ms = globalStats.modeStats[id];
-            const sessions = ms?.sessions ?? 0;
-            const played = sessions > 0;
-            const best = id === 'versus'
-              ? globalStats.versusWins
-              : (ms?.bestScore ?? bestForMode[id] ?? 0);
-            const avg = ms && ms.sessions > 0 ? Math.round(ms.totalScore / ms.sessions) : 0;
-            return (
-              <div key={id} style={{
-                background: 'var(--bg)', borderRadius: 10, border: '1px solid var(--border)',
-                padding: '14px 16px', opacity: played ? 1 : 0.55,
-              }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', gap: 10, marginBottom: 10 }}>
-                  <span style={{ fontFamily: 'var(--ff-u)', fontWeight: 700, fontSize: 17, color: 'var(--t1)', whiteSpace: 'nowrap' }}>{label}</span>
-                  <span style={{ fontFamily: 'var(--ff-u)', fontSize: 15, color: 'var(--t3)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{blurb}</span>
-                </div>
-                {played ? (
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                    <ModeMetric label={id === 'versus' ? 'Games' : 'Sessions'} value={String(sessions)} />
-                    <ModeMetric label={id === 'versus' ? 'Wins' : 'Best'} value={best.toLocaleString()} />
-                    {id !== 'versus' && <ModeMetric label="Avg" value={avg.toLocaleString()} />}
-                  </div>
-                ) : (
-                  <div style={{ fontFamily: 'var(--ff-u)', fontSize: 15, color: 'var(--t3)', fontWeight: 500 }}>
-                    Not played yet
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-
-        {!hasData ? (
-          <div style={{ textAlign: 'center', padding: '48px 0', color: 'var(--t3)', fontFamily: 'var(--ff-u)' }}>
-            <p>Play a round and the places you know will fill in here.</p>
-          </div>
+        {!hasCards ? (
+          <section className="panel">
+            <h2>Nothing here yet</h2>
+            <p className="muted">Do a session on {what} and what you’ve learned will show up here.</p>
+          </section>
         ) : (
           <>
-            {/* Map progress */}
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 12 }}>
-              <h2 style={{ fontFamily: 'var(--ff-d)', fontWeight: 700, fontSize: 21, color: 'var(--t1)' }}>
-                On the map
-              </h2>
-              <span style={{ fontFamily: 'var(--ff-u)', fontSize: 15, color: 'var(--t3)' }}>
-                {studied.length} / {countries.length} countries studied
-              </span>
-            </div>
-            <div className="panel mb-8 overflow-hidden">
-              <ProgressMap masteryMap={masteryMap} />
-            </div>
+            {/* ── Now ── */}
+            <section className="panel">
+              <h2>Where you are</h2>
+              <p className="report-lead">
+                You’d likely get <strong>{Math.round(scope.rightNow)}</strong> of the {scope.cards.length} you’ve met right, if asked now.
+              </p>
+              {types.map((type) => (
+                <StageBar
+                  key={type}
+                  title={type === 'country' ? (isUs ? 'States' : 'Countries') : 'Capitals'}
+                  counts={countStages(scope.cards.filter((c) => c.promptType === type), entries.length)}
+                  total={entries.length}
+                />
+              ))}
+              <dl className="stage-key">
+                {STAGES.map((s) => (
+                  <div key={s.id}><dt><i style={{ background: s.color }} />{s.label}</dt><dd>{s.note}</dd></div>
+                ))}
+              </dl>
+              <dl className="report-stats">
+                <Stat label="Right after a gap" value={scope.spaced.length ? percent(recalled, scope.spaced.length) : 'Not yet'} />
+                <Stat label="Questions answered" value={scope.attempts.toLocaleString()} />
+                <Stat label="Days studied" value={String(globalStats.daysPlayed.length)} />
+              </dl>
+            </section>
 
+            {!isUs && <div className="panel overflow-hidden"><ProgressMap masteryMap={strengthMap} /></div>}
 
-            {/* Adaptive insights */}
-            {hasInsights && (
-              <>
-                <h2 style={{ fontFamily: 'var(--ff-d)', fontWeight: 700, fontSize: 21, color: 'var(--t1)', marginBottom: 14 }}>
-                  What trips you up
-                </h2>
-                <ConfusionGraph confusions={confusions} />
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 16, marginBottom: 32 }}>
-                  {mixedUp.length > 0 && (
-                    <InsightCard title="Most mixed up" hint="Pairs you confuse for each other">
-                      {mixedUp.map((p, i) => (
-                        <InsightRow
-                          key={i}
-                          left={`${nameById.get(p.aId) ?? p.aId} ↔ ${nameById.get(p.bId) ?? p.bId}`}
-                          right={`${p.count}×`}
-                          tag={p.promptType}
-                        />
-                      ))}
-                    </InsightCard>
+            {/* ── So far ── */}
+            <section className="panel">
+              <h2>What has stuck</h2>
+              <p className="muted">How many {what} you’ve shown you can remember for a week or more.</p>
+              {scope.history.length > 1
+                ? <TrendChart data={scope.history} title={`${what} that have stuck`} unit="stuck" />
+                : <p className="note mt-3">Your line starts tomorrow. It only moves when you remember something after a gap.</p>}
+              <h3>Right after a gap of</h3>
+              <ul className="meters">
+                {scope.byGap.map((g) => (
+                  <li key={g.label}>
+                    <span>{g.label.replace('After ', '')}</span>
+                    <span className="meter">{g.total > 0 && <i style={{ width: percent(g.right, g.total) }} />}</span>
+                    <span>{g.total > 0 ? <><strong>{percent(g.right, g.total)}</strong> of {g.total}</> : 'Not tested yet'}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            {/* ── Next ── */}
+            <section className="panel">
+              <h2>Where you’re going</h2>
+              <p className="report-lead">
+                {scope.pace
+                  ? <>You’re making about <strong>{scope.pace.perWeek < 1 ? scope.pace.perWeek.toFixed(1) : Math.round(scope.pace.perWeek)}</strong> stick each week. At that pace, all {scope.total} would by <strong>{new Date(scope.pace.doneAt).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}</strong>.</>
+                  : 'After a week or so of progress, this will show when you’re on course to know them all.'}
+              </p>
+              <h3>Reviews coming up</h3>
+              <p className="muted">Places return just before you’d forget them, and always within three months.</p>
+              <ColumnChart data={scope.due} title="Reviews due over the next two weeks" unit="due" />
+            </section>
+
+            {/* ── By game ── */}
+            <section className="panel">
+              <h2>How each kind of game is going</h2>
+              <div className="my-3">
+                <Segmented
+                  label="Break down by"
+                  options={[{ id: 'mode', label: 'By mode' }, { id: 'question', label: 'By question' }]}
+                  value={breakdown}
+                  onChange={setBreakdown}
+                />
+              </div>
+              {breakdown === 'mode'
+                ? <Breakdown rows={MODES} groups={scope.modes} first="Mode" best={bestFor} />
+                : <Breakdown rows={QUESTIONS.filter((q) => (!isUs || q.id !== 'country:flag') && types.some((t) => q.id.startsWith(t)))} groups={scope.questions} first="Question" />}
+              <p className="mt-3 text-[15px] muted">
+                “After a gap” counts only answers given half a day or more since you last saw the place. That’s memory; the rest is partly momentum.
+              </p>
+            </section>
+
+            {/* ── Trouble ── */}
+            {(pairs.length > 0 || together.length > 0) && (
+              <section className="panel">
+                <h2>What trips you up</h2>
+                <div className="mt-3"><ConfusionGraph confusions={mixups} /></div>
+                <div className="grid gap-6 sm:grid-cols-2">
+                  {pairs.length > 0 && (
+                    <PairList title="Mixed up with each other" rows={pairs.map((p) => ({ a: nameOf(p.aId), b: nameOf(p.bId), count: p.count, tag: p.promptType === 'capital' ? 'capitals' : undefined }))} />
                   )}
-                  {hardestForYou.length > 0 && (
-                    <InsightCard title="Hardest for you" hint="By how often you trip on them">
-                      {hardestForYou.map(({ country }, i) => (
-                        <InsightRow key={i} left={country.name} right={country.region} />
-                      ))}
-                    </InsightCard>
-                  )}
-                  {oftenMissed.length > 0 && (
-                    <InsightCard title="Often missed together" hint="Weak spots that cluster">
-                      {oftenMissed.map((p, i) => (
-                        <InsightRow
-                          key={i}
-                          left={`${nameById.get(p.aId) ?? p.aId} + ${nameById.get(p.bId) ?? p.bId}`}
-                          right={`${p.count}×`}
-                        />
-                      ))}
-                    </InsightCard>
-                  )}
-                  {srsCards.length > 0 && (
-                    <InsightCard title="Review forecast" hint="Spaced-repetition schedule">
-                      <InsightRow left="Due today" right={`${reviewForecast.today}`} />
-                      <InsightRow left="Due this week" right={`${reviewForecast.week}`} />
-                      <InsightRow left="Scheduled in total" right={`${srsCards.length}`} />
-                    </InsightCard>
+                  {together.length > 0 && (
+                    <PairList title="Missed in the same session" rows={together.map((p) => ({ a: nameOf(p.aId), b: nameOf(p.bId), count: p.count }))} />
                   )}
                 </div>
-
-              </>
+              </section>
             )}
 
-            {/* Per-country list */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
-              <Segmented
-                label="Filter countries"
-                options={(['all', 'needs_improvement', 'killing_it'] as const).map((id) => ({ id, label: TAB_LABELS[id] }))}
-                value={activeTab}
-                onChange={setActiveTab}
-              />
-
-              {filteredCountries.length === 0 ? (
-                <div style={{ textAlign: 'center', padding: '48px 0', color: 'var(--t3)', fontFamily: 'var(--ff-u)' }}>
-                  <p>No countries match this filter.</p>
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {filteredCountries.map(({ country, cm, km }) => (
-                    <div key={country.id} className="progress-country-row" style={{
-                      background: 'var(--bg)', borderRadius: 10, border: '1px solid var(--border)',
-                      padding: '12px 16px', display: 'flex', alignItems: 'center', gap: 16,
-                      transition: 'border-color 0.14s',
-                    }}>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontFamily: 'var(--ff-u)', fontWeight: 700, fontSize: 17, color: 'var(--t1)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {country.name}
-                        </div>
-                        <div style={{ fontSize: 15, color: 'var(--t3)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {country.capital} <span style={{ color: 'var(--border-hi)', margin: '0 4px' }}>·</span> {country.region}
-                        </div>
-                      </div>
-                      <div className="progress-row-metrics" style={{ display: 'flex', gap: 16, alignItems: 'center', textAlign: 'right' }}>
-                        <MasteryPip label="Country" value={cm} color={masteryColor(cm)} />
-                        <MasteryPip label="Capital" value={km} color={masteryColor(km)} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            {/* ── Each place ── */}
+            <section className="panel">
+              <h2>Place by place</h2>
+              <div className="my-3">
+                <Segmented
+                  label="List"
+                  options={[{ id: 'risk', label: 'Most likely to slip' }, { id: 'all', label: `All ${scope.cards.length} you’ve met` }]}
+                  value={tab}
+                  onChange={setTab}
+                />
+              </div>
+              <ul className="place-list">
+                {list.map(({ card, place }) => {
+                  const stage = STAGES.find((s) => s.id === stageOf(card))!;
+                  return (
+                    <li key={srsKey(card.itemId, card.promptType)}>
+                      <span>
+                        <b>{card.promptType === 'country' ? place.name : place.capital}</b>
+                        <small>{card.promptType === 'country' ? place.region : `Capital of ${place.name}`}</small>
+                      </span>
+                      <span className="place-stage"><i style={{ background: stage.color }} />{stage.label}</span>
+                      <span className="place-due"><b>{Math.round(retrievability(card) * 100)}%</b><small>Back {whenDue(card)}</small></span>
+                    </li>
+                  );
+                })}
+              </ul>
+              <p className="mt-3 text-[15px] muted">The percentage is the chance you’d remember it right now.</p>
+            </section>
           </>
         )}
       </div>
@@ -356,65 +295,76 @@ export function AccountLanding({
   );
 }
 
-function StatCard({ label, value }: { label: string; value: string }) {
+function Stat({ label, value }: { label: string; value: string }) {
+  return <div><dt>{label}</dt><dd>{value}</dd></div>;
+}
+
+function StageBar({ title, counts, total }: { title: string; counts: Record<Stage, number>; total: number }) {
+  const shown = STAGES.filter((s) => counts[s.id] > 0);
   return (
-    <div style={{
-      background: 'var(--bg)', borderRadius: 10, border: '1px solid var(--border)',
-      padding: '16px', textAlign: 'center',
-    }}>
-      <div style={{ fontFamily: 'var(--ff-d)', fontWeight: 700, fontSize: 28, color: 'var(--t1)', marginBottom: 4 }}>
-        {value}
+    <div className="stage-row">
+      <h3>{title}</h3>
+      <div className="stage-bar" aria-hidden="true">
+        {shown.map((s) => <i key={s.id} title={`${s.label}: ${counts[s.id]}`} style={{ flexGrow: counts[s.id], background: s.color }} />)}
       </div>
-      <div style={{ fontSize: 15, color: 'var(--t3)', fontFamily: 'var(--ff-u)' }}>
-        {label}
-      </div>
+      <p>
+        {shown.map((s) => <span key={s.id}><i style={{ background: s.color }} /><strong>{counts[s.id]}</strong> {s.label.toLowerCase()}</span>)}
+        <span className="muted">of {total}</span>
+      </p>
     </div>
   );
 }
 
-function InsightCard({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
+function Breakdown({ rows, groups, first, best }: {
+  rows: { id: string; label: string }[];
+  groups: AnswerGroup[];
+  first: string;
+  best?: (id: string) => string;
+}) {
+  const byKey = new Map(groups.map((g) => [g.key, g]));
   return (
-    <div style={{
-      background: 'var(--bg)', borderRadius: 10, border: '1px solid var(--border)', padding: '16px 18px',
-    }}>
-      <div style={{ fontFamily: 'var(--ff-d)', fontSize: 18, color: 'var(--t1)', marginBottom: 2 }}>{title}</div>
-      <div style={{ fontSize: 15, color: 'var(--t3)', fontFamily: 'var(--ff-u)', marginBottom: 12 }}>{hint}</div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>{children}</div>
+    <div className="overflow-x-auto">
+      <table className="breakdown">
+        <thead>
+          <tr><th>{first}</th><th>Answers</th><th>Right</th><th>After a gap</th><th>Typical time</th>{best && <th>Best</th>}</tr>
+        </thead>
+        <tbody>
+          {rows.map(({ id, label }) => {
+            const g = byKey.get(id);
+            const record = best?.(id);
+            return (
+              <tr key={id} className={g ? '' : 'is-empty'}>
+                <th scope="row">{label}</th>
+                {g ? (
+                  <>
+                    <td>{g.answers.toLocaleString()}</td>
+                    <td>{percent(g.right, g.answers)}</td>
+                    <td>{g.recalls > 0 ? <strong>{percent(g.recalled, g.recalls)}</strong> : 'None yet'}</td>
+                    <td>{g.typicalMs === null ? '' : `${(g.typicalMs / 1000).toFixed(1)} s`}</td>
+                  </>
+                ) : <td colSpan={4}>Not played yet</td>}
+                {best && <td>{record}</td>}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }
 
-function InsightRow({ left, right, tag }: { left: string; right: string; tag?: string }) {
+function PairList({ title, rows }: { title: string; rows: { a: string; b: string; count: number; tag?: string }[] }): ReactNode {
   return (
-    <div style={{
-      display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
-      fontFamily: 'var(--ff-u)', fontSize: 16, color: 'var(--t1)',
-    }}>
-      <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-        {left}
-        {tag && <span style={{ color: 'var(--t3)', fontSize: 14, marginLeft: 6 }}>{tag}</span>}
-      </span>
-      <span style={{ color: 'var(--t3)', fontSize: 15, flexShrink: 0 }}>{right}</span>
-    </div>
-  );
-}
-
-function ModeMetric({ label, value }: { label: string; value: string }) {
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0, flex: 1 }}>
-      <span style={{ fontFamily: 'var(--ff-d)', fontWeight: 700, fontSize: 18, color: 'var(--t1)', lineHeight: 1.1, fontVariantNumeric: 'lining-nums tabular-nums', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{value}</span>
-      <span style={{ fontFamily: 'var(--ff-u)', fontSize: 14, color: 'var(--t3)', marginTop: 3 }}>{label}</span>
-    </div>
-  );
-}
-
-function MasteryPip({ label, value, color }: { label: string; value: number; color: string }) {
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, minWidth: 48 }}>
-      <div style={{ width: '100%', background: 'var(--s1)', borderRadius: 10, height: 6, overflow: 'hidden', border: '1px solid var(--border)' }}>
-        <div style={{ height: '100%', borderRadius: 10, background: color, transition: 'width 0.5s', width: `${Math.round(value * 100)}%` }} />
-      </div>
-      <span style={{ fontSize: 14, color: 'var(--t3)', fontFamily: 'var(--ff-u)' }}>{label}</span>
+    <div>
+      <h3 className="mb-2 text-lg">{title}</h3>
+      <ul className="flex flex-col gap-1.5">
+        {rows.map((r) => (
+          <li key={`${r.a}${r.b}${r.tag}`} className="flex justify-between gap-3">
+            <span>{r.a} and {r.b}{r.tag && <span className="muted"> ({r.tag})</span>}</span>
+            <span className="muted">{r.count}×</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

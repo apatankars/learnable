@@ -1,7 +1,10 @@
-export type GameMode = 'country' | 'capital' | 'both' | 'practice' | 'learn' | 'review' | 'versus' | 'facts';
+// Study modes (daily, mistakes, check) are about memory and are never scored.
+// country, capital and both are the scored quizzes.
+export type StudyMode = 'daily' | 'mistakes' | 'check';
+export type GameMode = 'country' | 'capital' | 'both' | StudyMode | 'versus' | 'facts';
 export type PromptType = 'country' | 'capital';
 export type Topic = 'world' | 'us-states';
-export type GamePhase = 'idle' | 'playing' | 'paused' | 'gameover' | 'teaching';
+export type GamePhase = 'idle' | 'playing' | 'paused' | 'gameover';
 export type CountryColorState = 'default' | 'current' | 'correct' | 'skipped' | 'wrong' | 'teaching' | 'neighbor';
 export type MatchTier = 'correct' | 'fuzzy' | 'wrong';
 
@@ -17,9 +20,11 @@ export interface CountryEntry {
   independent: boolean;
 }
 
-// How the user answers: typing the name, clicking the place on the map, or
-// naming the country whose flag is shown (typed, but prompted by the flag).
-export type AnswerFormat = 'typed' | 'locate' | 'flag';
+// How the user answers: typing the name, clicking the place on the map, naming
+// the country whose flag is shown, or (study only) naming the country a given
+// capital belongs to.
+export type AnswerFormat = 'typed' | 'locate' | 'flag' | 'reverse';
+export type QuizFormat = Exclude<AnswerFormat, 'reverse'> | 'mixed';
 
 export interface GamePrompt {
   countryId: string;
@@ -68,10 +73,12 @@ export interface GameSettings {
   blindMode: boolean;
   regionFilter: string[];
   includeDependent: boolean;
-  practicePrompts?: 'country' | 'capital' | 'both';
+  practicePrompts?: 'country' | 'capital' | 'both'; // what the study modes ask about
   versusPrompts?: 'country' | 'capital' | 'both';
-  answerFormats?: AnswerFormat | 'mixed'; // default 'typed'; 'mixed' ≈ 50/50 on country prompts
-  learnScope?: 'resume' | 'scratch'; // learn only — default 'resume': skip already-learned items
+  answerFormats?: QuizFormat; // quizzes only, default 'typed'
+  studySize?: 10 | 20 | 40; // places per study session, default 20
+  studyNew?: 'none' | 'some' | 'lots'; // how much new material daily study may add
+  studyFormats?: 'mixed' | 'typed'; // default 'mixed': vary the cue between recalls
 }
 
 export interface MatchResult {
@@ -130,6 +137,22 @@ export interface SrsCard {
   lastReviewAt: number; // epoch ms
 }
 
+// One answer, as logged for the account page and for fitting the schedule.
+export interface AnswerEvent {
+  itemId: string;
+  promptType: PromptType;
+  mode: GameMode;
+  format: AnswerFormat;
+  correct: boolean;
+  hintUsed: boolean;
+  timeMs: number;
+  elapsedDays: number | null; // since last seen; null the first time
+  stabilityBefore: number | null; // null the first time
+  stabilityAfter: number | null; // null for flags, which have no memory card
+  confusedWithId?: string;
+  at: number; // epoch ms
+}
+
 // A directed confusion edge: shown `shownId`, the user answered with `answeredId`.
 export interface ConfusionEdge {
   shownId: string;
@@ -154,18 +177,7 @@ export interface ComissPair {
   count: number;
 }
 
-export interface UserSettings {
-  mode: GameMode;
-  topic?: Topic;
-  timeLimitSeconds: number;
-  noTimeLimit: boolean;
-  blindMode: boolean;
-  regionFilter: string[];
-  includeDependent: boolean;
-  practicePrompts?: 'country' | 'capital' | 'both';
-  versusPrompts?: 'country' | 'capital' | 'both';
-  answerFormats?: AnswerFormat | 'mixed';
-}
+export type UserSettings = GameSettings;
 
 export type TimeMode = 'blitz' | 'standard' | 'infinite';
 

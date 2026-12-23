@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { GlobeMap as OrbisGlobe } from './GlobeMap';
 import { Bar, Stage } from '../ui/Stage';
 import { Icon } from '../ui/Icon';
-import type {
+import type { AttemptResult,
   CountryEntry,
   GamePrompt,
   GameSettings,
@@ -137,7 +137,8 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     // Finish handled internally.
   }, []);
 
-  const engine = useGameEngine(recordAttempt, handleFinish);
+  const recordAnswer = useCallback((result: AttemptResult) => recordAttempt(result, 'versus'), [recordAttempt]);
+  const engine = useGameEngine(recordAnswer, handleFinish);
   const { session, getFirstPrompt, submitAnswer, submitSkip, endGame } = engine;
 
   const showBanner = useCallback((message: string) => {

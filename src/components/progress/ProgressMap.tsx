@@ -16,7 +16,7 @@ const LEGEND = [
   { label: 'Not tried', color: MAP.land },
   { label: 'Needs work', color: '#c96a3f' },
   { label: 'Getting there', color: '#e2a33a' },
-  { label: 'Known', color: '#5fae7b' },
+  { label: 'Holding', color: '#5fae7b' },
 ];
 
 function fillFor(mastery: number | undefined): string {
@@ -75,7 +75,7 @@ export function ProgressMap({ masteryMap }: { masteryMap: Record<string, number>
       )}
       <figcaption className="flex min-h-12 flex-wrap items-center gap-x-5 gap-y-1 px-4 py-2 text-base">
         {country ? (
-          <span><strong>{country.name}</strong> {mastery === undefined ? 'not tried yet' : `${Math.round(mastery * 100)}% known`}</span>
+          <span><strong>{country.name}</strong> {mastery === undefined ? 'not tried yet' : `${Math.round(mastery * 100)}% strength`}</span>
         ) : LEGEND.map(({ label, color }) => (
           <span key={label} className="inline-flex items-center gap-2">
             <i className="h-3.5 w-3.5 rounded-full" style={{ background: color, border: `1px solid ${MAP.coast}` }} />{label}

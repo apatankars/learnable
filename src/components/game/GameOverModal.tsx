@@ -6,7 +6,7 @@ interface GameOverModalProps {
   isNewBest: boolean;
   missed: string[];
   onPlayAgain: () => void;
-  onPractice: () => void;
+  onFixMistakes: () => void;
   onViewProgress: () => void;
   onViewLeaderboard: () => void;
   onReturnToMenu: () => void;
@@ -16,7 +16,7 @@ interface GameOverModalProps {
 const SHOWN_MISSES = 12;
 
 export function GameOverModal({
-  session, isNewBest, missed, onPlayAgain, onPractice, onViewProgress, onViewLeaderboard, onReturnToMenu, user,
+  session, isNewBest, missed, onPlayAgain, onFixMistakes, onViewProgress, onViewLeaderboard, onReturnToMenu, user,
 }: GameOverModalProps) {
   const right = session.attempts.filter((a) => a.correct).length;
   const accuracy = session.attempts.length > 0 ? Math.round((right / session.attempts.length) * 100) : 0;
@@ -44,8 +44,8 @@ export function GameOverModal({
 
         <div className="mt-6 grid gap-2">
           <button type="button" className="btn btn-primary btn-lg" onClick={onPlayAgain} autoFocus>Play again</button>
-          {user && missed.length > 0 && (
-            <button type="button" className="btn" onClick={onPractice}>Practice weak spots</button>
+          {missed.length > 0 && (
+            <button type="button" className="btn" onClick={onFixMistakes}>Fix mistakes</button>
           )}
         </div>
         <div className="mt-2 flex flex-wrap justify-center">

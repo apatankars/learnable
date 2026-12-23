@@ -1,4 +1,6 @@
-import type { CountryProgress, GlobalStats, UserSettings, CountryEntry } from '../types';
+import type {
+  ConfusionEdge, CountryProgress, GlobalStats, AnswerEvent, SrsCard, UserSettings, CountryEntry,
+} from '../types';
 import { DEFAULT_ABILITY, seedRating } from './adaptive';
 import countriesData from '../data/countries.json';
 
@@ -8,29 +10,38 @@ const difficultyById = new Map(
   (countriesData as CountryEntry[]).map(c => [c.id, c.difficulty as number]),
 );
 
-export function getMastery(p: CountryProgress, type: 'country' | 'capital'): number {
-  const attempts = type === 'country' ? p.countryAttempts : p.capitalAttempts;
-  const correct = type === 'country' ? p.countryCorrect : p.capitalCorrect;
-  if (attempts === 0) return 0;
-  return (correct / attempts) * Math.min(1, attempts / 5);
+// What a signed-out visitor has learned. Remembering is the whole point, so it's
+// kept on this device until they make an account, which then takes it over.
+export interface GuestData {
+  progress: Record<string, CountryProgress>;
+  stats: GlobalStats;
+  srs: Record<string, SrsCard>;
+  confusions: ConfusionEdge[];
+  answers: AnswerEvent[];
 }
 
-export function loadProgress(): Record<string, CountryProgress> {
-  return {};
+const GUEST_KEY = 'learnable_guest';
+
+export function loadGuest(): GuestData {
+  const empty: GuestData = { progress: {}, stats: defaultGlobalStats(), srs: {}, confusions: [], answers: [] };
+  try {
+    const raw = localStorage.getItem(GUEST_KEY);
+    return raw ? { ...empty, ...JSON.parse(raw) } : empty;
+  } catch {
+    return empty;
+  }
 }
 
-export function saveProgress(progress: Record<string, CountryProgress>): void {
-  // No-op for unauthenticated users, auth users save to server via useProgress
-  void progress;
+export function saveGuest(data: GuestData): void {
+  try {
+    localStorage.setItem(GUEST_KEY, JSON.stringify(data));
+  } catch {
+    // Storage full or blocked: carry on for this visit only.
+  }
 }
 
-export function loadGlobalStats(): GlobalStats {
-  return defaultGlobalStats();
-}
-
-export function saveGlobalStats(stats: GlobalStats): void {
-  // No-op for unauthenticated users
-  void stats;
+export function clearGuest(): void {
+  localStorage.removeItem(GUEST_KEY);
 }
 
 export function loadSettings(): UserSettings | null {
@@ -46,7 +57,7 @@ export function saveSettings(settings: UserSettings): void {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
 }
 
-function defaultGlobalStats(): GlobalStats {
+export function defaultGlobalStats(): GlobalStats {
   return {
     totalSessions: 0,
     totalScore: 0,

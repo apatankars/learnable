@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "build:atlas": "node scripts/build-atlas.mjs",
     "lint": "eslint .",
+    "test": "vitest run",
     "preview": "vite preview",
     "ios:sync": "npm run build && cap sync ios",
     "ios:open": "cap open ios",
@@ -48,6 +49,7 @@
     "typescript": "~6.0.2",
     "typescript-eslint": "^8.58.0",
     "vite": "^8.0.4",
+    "vitest": "^5.1.2",
     "world-atlas": "^2.0.2"
   }
 }

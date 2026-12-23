@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
-import type { ConfusionEdge, CountryEntry } from '../../types';
-import countriesData from '../../data/countries.json';
+import type { ConfusionEdge } from '../../types';
+import { getDataset } from '../../lib/dataset';
 
-const nameById = new Map((countriesData as CountryEntry[]).map(c => [c.id, c.name]));
+const nameById = new Map([...getDataset('world').entries, ...getDataset('us-states').entries].map(c => [c.id, c.name]));
 
 interface ConfusionGraphProps {
   confusions: ConfusionEdge[];
