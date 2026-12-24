@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import type { AnswerFormat, GameSettings, Topic } from '../../types';
+import type { GameSettings, QuizFormat, Topic } from '../../types';
 import { getRegions } from '../../lib/dataset';
 import { Segmented } from '../ui/Segmented';
 
@@ -25,17 +25,51 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
   const { mode, regionFilter } = settings;
 
   const time = settings.noTimeLimit ? 'none' : settings.timeLimitSeconds === 60 ? 'blitz' : 'standard';
-  const formats: { id: AnswerFormat | 'mixed'; label: string }[] = [
+  const formats: { id: QuizFormat; label: string }[] = [
     { id: 'typed', label: 'Type it' },
     { id: 'locate', label: 'Find it' },
     ...(isUs ? [] : [{ id: 'flag' as const, label: 'Flags' }]),
     { id: 'mixed', label: 'Mixed' },
   ];
-  const picksPrompts = mode === 'practice' || mode === 'learn' || mode === 'versus';
+  const isStudy = mode === 'daily' || mode === 'mistakes' || mode === 'check';
+  const picksPrompts = isStudy || mode === 'versus';
 
   return (
     <div className="flex flex-col gap-5">
-      {mode !== 'review' && (
+      {isStudy && (
+        <Group title="Places per session">
+          <Segmented
+            label="Places per session"
+            options={[{ id: '10', label: '10' }, { id: '20', label: '20' }, { id: '40', label: '40' }]}
+            value={String(settings.studySize ?? 20) as '10' | '20' | '40'}
+            onChange={(id) => update({ studySize: Number(id) as 10 | 20 | 40 })}
+          />
+        </Group>
+      )}
+
+      {mode === 'daily' && (
+        <Group title="New places" note="New places wait while you have a lot to catch up on.">
+          <Segmented
+            label="New places"
+            options={[{ id: 'none', label: 'None' }, { id: 'some', label: 'Some' }, { id: 'lots', label: 'Lots' }]}
+            value={settings.studyNew ?? 'some'}
+            onChange={(id) => update({ studyNew: id })}
+          />
+        </Group>
+      )}
+
+      {isStudy && (
+        <Group title="Answer by" note="Mixed also asks you to find places on the map and match capitals back to them, which sticks better.">
+          <Segmented
+            label="Answer by"
+            options={[{ id: 'mixed', label: 'Mixed' }, { id: 'typed', label: 'Typing only' }]}
+            value={settings.studyFormats ?? 'mixed'}
+            onChange={(id) => update({ studyFormats: id })}
+          />
+        </Group>
+      )}
+
+      {!isStudy && (
         <Group title="Time">
           <Segmented
             label="Time"
@@ -46,8 +80,8 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
         </Group>
       )}
 
-      {/* Not for versus (no locate there) or learn (its tests are typed). */}
-      {mode !== 'versus' && mode !== 'learn' && (
+      {/* Versus has no way to click the map. */}
+      {mode !== 'versus' && !isStudy && (
         <Group title="Answer by" note={settings.answerFormats && settings.answerFormats !== 'typed' ? 'Capitals are always typed.' : undefined}>
           <Segmented label="Answer by" options={formats} value={settings.answerFormats ?? 'typed'} onChange={(id) => update({ answerFormats: id })} />
         </Group>

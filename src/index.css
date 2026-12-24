@@ -547,3 +547,71 @@
   .home-section { margin-top: 18px; }
   .home-start { bottom: -24px; margin: auto -18px -24px; padding: 12px 18px 16px; }
 }
+
+/* ── Progress report ──────────────────────────────────────────────────── */
+
+.report { display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 800px; margin: 0 auto; padding: 20px 16px 48px; }
+.report > .panel { box-shadow: 0 1px 3px rgb(10 40 60 / 0.14); }
+.report > section.panel { padding: 22px clamp(16px, 4vw, 26px); }
+.report h2 { font-size: 23px; }
+.report section h3 { font-size: 18px; }
+.report-who { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.report-who .btn { flex-shrink: 0; }
+.report-lead + h3 { margin-top: 18px; }
+.report-who p { min-width: 0; overflow-wrap: anywhere; }
+.report-filters { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.report-lead { margin-top: 4px; font-size: 19px; color: var(--text-2); }
+.report-lead strong { color: var(--ink); }
+.report .chart { margin-top: 14px; }
+.report .chart + *, .report .chart-table { margin-bottom: 18px; }
+
+.stage-row { margin-top: 18px; }
+.stage-bar { display: flex; gap: 2px; height: 14px; margin: 8px 0; border-radius: 7px; overflow: hidden; }
+.stage-bar > i { flex-basis: 0; min-width: 3px; }
+.stage-row p { display: flex; flex-wrap: wrap; gap: 2px 16px; }
+.stage-row p i, .stage-key dt i, .place-stage i { display: inline-block; width: 11px; height: 11px; margin-right: 6px; border-radius: 3px; }
+.stage-key { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); gap: 4px 16px; margin-top: 18px; font-size: 15px; color: var(--text-3); }
+.stage-key > div { display: flex; gap: 6px; }
+.stage-key dt { font-weight: 700; color: var(--text-2); white-space: nowrap; }
+.report-stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+.report-stats dt { font-size: 15px; color: var(--text-3); }
+.report-stats dd { font-size: 26px; font-weight: 800; }
+
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; overflow: visible; touch-action: pan-y; }
+.chart rect:focus-visible { outline-offset: -2px; }
+.chart-text { fill: var(--text-3); font: 500 14px var(--font); }
+.chart-text.is-strong { fill: var(--ink); font-weight: 800; font-size: 17px; }
+.chart-tip { position: absolute; padding: 3px 10px; border-radius: 8px; background: var(--ink); color: #fff; font-size: 15px; white-space: nowrap; transform: translate(-50%, calc(-100% - 10px)); pointer-events: none; }
+.chart-table summary { width: fit-content; padding: 6px 0; font-size: 15px; color: var(--text-3); cursor: pointer; }
+.chart-table > div { max-height: 220px; overflow-y: auto; }
+.chart-table th, .chart-table td { padding: 2px 24px 2px 0; text-align: left; font-variant-numeric: tabular-nums; }
+
+.meters { display: grid; gap: 8px; margin-top: 10px; }
+.meters li { display: grid; grid-template-columns: 130px 1fr 110px; align-items: center; gap: 14px; }
+.meters li > :last-child { color: var(--text-2); font-size: 16px; }
+.meter { height: 8px; border-radius: 4px; background: var(--water); overflow: hidden; }
+.meter i { display: block; height: 100%; border-radius: 4px; background: #2477a0; }
+
+.breakdown { width: 100%; border-collapse: collapse; font-size: 16px; font-variant-numeric: lining-nums tabular-nums; }
+.breakdown th, .breakdown td { padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+.breakdown th:first-child { text-align: left; }
+.breakdown thead th { font-size: 15px; font-weight: 500; color: var(--text-3); }
+.breakdown tr > :last-child { padding-right: 0; }
+.breakdown .is-empty td, .breakdown .is-empty th { color: var(--text-3); font-weight: 500; }
+
+.place-list li { display: grid; grid-template-columns: 1fr 100px 110px; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.place-list small { display: block; font-size: 15px; color: var(--text-3); }
+.place-list b { font-weight: 700; }
+.place-due { text-align: right; }
+
+@media (max-width: 560px) {
+  .report-filters { grid-template-columns: 1fr; }
+  .breakdown { font-size: 15px; }
+  .breakdown th, .breakdown td { padding-right: 8px; white-space: normal; }
+  .breakdown thead th { font-size: 14px; line-height: 1.15; vertical-align: bottom; }
+  .meters li { grid-template-columns: 105px 1fr 92px; gap: 10px; }
+  .place-list li { grid-template-columns: 1fr 88px 94px; gap: 8px; }
+  .chart-text { font-size: 21px; }
+  .chart-text.is-strong { font-size: 25px; }
+}

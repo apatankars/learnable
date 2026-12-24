@@ -1,24 +1,26 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
-import type { CountryProgress, AttemptResult, GlobalStats, ConfusionEdge, ComissPair, GameMode, ModeStat, SrsCard } from '../types';
+import type { GuestData } from '../lib/progressStorage';
+import type { CountryProgress, AttemptResult, GlobalStats, ConfusionEdge, ComissPair, GameMode, ModeStat, AnswerEvent, SrsCard } from '../types';
 import {
-  loadProgress, saveProgress, loadGlobalStats, saveGlobalStats,
-  defaultProgress, getMastery,
+  loadGuest, saveGuest, clearGuest, defaultGlobalStats, defaultProgress,
 } from '../lib/progressStorage';
-import { updateRatings, DEFAULT_ABILITY } from '../lib/adaptive';
+import { updateRatings } from '../lib/adaptive';
 import {
-  srsKey, gradeFromAttempt, createCard, reviewCard, seedCardFromHistory, dueCounts,
+  srsKey, gradeFromAttempt, createCard, reviewCard, seedCardFromHistory, elapsedDays, personalScale,
 } from '../lib/srs';
 import { supabase } from '../lib/supabase';
 
 // ── Supabase helpers ──────────────────────────────────────────────────────────
 
-async function fetchServerProgress(userId: string): Promise<Record<string, CountryProgress> | null> {
+// null means the account has no rows yet, undefined that the request failed. The
+// two must not be confused: the first moves this device's data into the account.
+async function fetchServerProgress(userId: string): Promise<Record<string, CountryProgress> | null | undefined> {
   const { data, error } = await supabase
     .from('user_progress')
     .select('*')
     .eq('user_id', userId);
-  if (error || !data) return null;
+  if (error || !data) return undefined;
   if (data.length === 0) return null;
 
   const result: Record<string, CountryProgress> = {};
@@ -117,13 +119,84 @@ async function bulkUpsertSrs(userId: string, cards: SrsCard[]) {
   }
 }
 
-async function fetchServerStats(userId: string): Promise<GlobalStats | null> {
+// Enough for a year or so of regular study. The server keeps everything; a
+// guest's log lives in localStorage, so it's shorter.
+const ANSWERS_KEPT = { account: 6000, guest: 2000 };
+const PAGE = 1000; // the most Supabase returns at once
+
+// Newest answers, oldest first. Empty if answers.sql hasn't been applied.
+async function fetchAnswers(userId: string): Promise<AnswerEvent[]> {
+  const answers: AnswerEvent[] = [];
+  for (let from = 0; from < ANSWERS_KEPT.account; from += PAGE) {
+    const { data, error } = await supabase
+      .from('user_answers')
+      .select('*')
+      .eq('user_id', userId)
+      .order('at', { ascending: false })
+      .range(from, from + PAGE - 1);
+    if (error || !data) break;
+    for (const row of data) {
+      answers.push({
+        itemId: row.item_id,
+        promptType: row.prompt_type,
+        mode: row.mode,
+        format: row.format,
+        correct: row.correct,
+        hintUsed: row.hint_used,
+        timeMs: row.time_ms,
+        elapsedDays: row.elapsed_days,
+        stabilityBefore: row.stability_before,
+        stabilityAfter: row.stability_after,
+        confusedWithId: row.confused_with ?? undefined,
+        at: row.at,
+      });
+    }
+    if (data.length < PAGE) break;
+  }
+  return answers.reverse();
+}
+
+async function insertAnswers(userId: string, events: AnswerEvent[]) {
+  for (let i = 0; i < events.length; i += 500) {
+    await supabase.from('user_answers').insert(events.slice(i, i + 500).map(e => ({
+      user_id: userId,
+      item_id: e.itemId,
+      prompt_type: e.promptType,
+      mode: e.mode,
+      format: e.format,
+      correct: e.correct,
+      hint_used: e.hintUsed,
+      time_ms: e.timeMs,
+      elapsed_days: e.elapsedDays,
+      stability_before: e.stabilityBefore,
+      stability_after: e.stabilityAfter,
+      confused_with: e.confusedWithId ?? null,
+      at: e.at,
+    })));
+  }
+}
+
+// Cards for a history that predates them, or whose schedule couldn't be read.
+function seedCards(progress: Record<string, CountryProgress>, stats: GlobalStats, now: number): Record<string, SrsCard> {
+  const seeded: Record<string, SrsCard> = {};
+  for (const p of Object.values(progress)) {
+    for (const pt of ['country', 'capital'] as const) {
+      const card = seedCardFromHistory(p, pt, pt === 'country' ? stats.countryAbility : stats.capitalAbility, now);
+      if (card) seeded[srsKey(card.itemId, pt)] = card;
+    }
+  }
+  return seeded;
+}
+
+// As with progress: null for no row, undefined for a failed request.
+async function fetchServerStats(userId: string): Promise<GlobalStats | null | undefined> {
   const { data, error } = await supabase
     .from('user_stats')
     .select('*')
     .eq('user_id', userId)
-    .single();
-  if (error || !data) return null;
+    .maybeSingle();
+  if (error) return undefined;
+  if (!data) return null;
   return {
     totalSessions: data.total_sessions,
     totalScore: data.total_score,
@@ -189,21 +262,43 @@ async function upsertStats(userId: string, stats: GlobalStats) {
   }, { onConflict: 'user_id' });
 }
 
-async function migrateLocalToServer(userId: string, local: Record<string, CountryProgress>, localStats: GlobalStats) {
-  for (const p of Object.values(local)) {
+async function moveGuestToServer(userId: string, guest: GuestData) {
+  for (const p of Object.values(guest.progress)) {
     await upsertProgress(userId, p);
   }
-  await upsertStats(userId, localStats);
+  await upsertStats(userId, guest.stats);
+  await bulkUpsertSrs(userId, Object.values(guest.srs));
+  await insertAnswers(userId, guest.answers);
+  for (const e of guest.confusions) {
+    // The server only counts up by one at a time; the cap keeps this short.
+    for (let i = 0; i < Math.min(e.count, 5); i++) await incrementConfusion(userId, e);
+  }
+}
+
+// Loads are retried, because playing on without them would save a blank slate
+// over the real record.
+async function insist<T>(load: () => Promise<T | undefined>): Promise<T | undefined> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = await load();
+    if (result !== undefined) return result;
+    await new Promise(resolve => setTimeout(resolve, 600 * (attempt + 1)));
+  }
+  return undefined;
 }
 
 // ── Hook ──────────────────────────────────────────────────────────────────────
 
 export function useProgress(user: User | null = null) {
-  const [progress, setProgress] = useState<Record<string, CountryProgress>>(() => loadProgress());
-  const [globalStats, setGlobalStats] = useState<GlobalStats>(() => loadGlobalStats());
-  const [confusions, setConfusions] = useState<ConfusionEdge[]>([]);
+  const [guest] = useState(loadGuest);
+  const [progress, setProgress] = useState<Record<string, CountryProgress>>(guest.progress);
+  const [globalStats, setGlobalStats] = useState<GlobalStats>(guest.stats);
+  const [confusions, setConfusions] = useState<ConfusionEdge[]>(guest.confusions);
   const [comiss, setComiss] = useState<ComissPair[]>([]);
-  const [srs, setSrs] = useState<Record<string, SrsCard>>({});
+  const [srs, setSrs] = useState<Record<string, SrsCard>>(guest.srs);
+  const [answers, setAnswers] = useState<AnswerEvent[]>(guest.answers);
+  // Whose data is in state: a user id, 'guest', or null while switching.
+  // Sessions are planned from this data, so they wait for it.
+  const [owner, setOwner] = useState<string | null>(user ? null : 'guest');
   const userRef = useRef<User | null>(user);
   userRef.current = user;
   // Mirrors of state so the (stable) callbacks can read the latest values
@@ -214,52 +309,76 @@ export function useProgress(user: User | null = null) {
   progressRef.current = progress;
   const srsRef = useRef<Record<string, SrsCard>>(srs);
   srsRef.current = srs;
+  // False until the account's saved data has been read, so guesses made in its
+  // absence never overwrite it. Schedules can fail on their own if srs.sql
+  // hasn't been applied.
+  const writable = useRef(false);
+  const srsWritable = useRef(false);
+  const saveId = () => (writable.current ? userRef.current?.id : undefined);
+  const scale = useMemo(() => personalScale(answers), [answers]);
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
 
-  // Load server data when user logs in
+  // Load the right person's data on sign-in and sign-out
   useEffect(() => {
-    if (!user) return;
+    let live = true;
+    const show = (data: GuestData, pairs: ComissPair[], id: string) => {
+      if (!live) return;
+      setProgress(data.progress);
+      setGlobalStats(data.stats);
+      setSrs(data.srs);
+      setConfusions(data.confusions);
+      setAnswers(data.answers);
+      setComiss(pairs);
+      setOwner(id);
+    };
+
+    writable.current = false;
+    srsWritable.current = false;
+    if (!user) {
+      show(loadGuest(), [], 'guest');
+      return;
+    }
+    setOwner(null);
     (async () => {
-      const serverProgress = await fetchServerProgress(user.id);
-      const serverStats = await fetchServerStats(user.id);
+      const [serverProgress, serverStats, serverConfusions, serverComiss, serverSrs, serverAnswers] = await Promise.all([
+        insist(() => fetchServerProgress(user.id)), insist(() => fetchServerStats(user.id)), fetchConfusions(user.id),
+        fetchComiss(user.id), fetchSrs(user.id), fetchAnswers(user.id),
+      ]);
+      if (!live) return;
+      writable.current = serverProgress !== undefined && serverStats !== undefined;
+      srsWritable.current = writable.current && serverSrs !== null;
 
-      if (!serverProgress) {
-        // First login — migrate local data to server
-        const local = loadProgress();
-        const localStats = loadGlobalStats();
-        await migrateLocalToServer(user.id, local, localStats);
-      } else {
-        setProgress(serverProgress);
-        if (serverStats) setGlobalStats(serverStats);
+      if (serverProgress === null && serverStats === null) {
+        // New account: it takes over what was learned on this device.
+        const local = loadGuest();
+        show(local, [], user.id);
+        await moveGuestToServer(user.id, local);
+        // Let go of the local copy only once it has clearly arrived.
+        const arrived = await fetchServerProgress(user.id);
+        if (Object.keys(arrived ?? {}).length >= Object.keys(local.progress).length) clearGuest();
+        return;
       }
-      setConfusions(await fetchConfusions(user.id));
-      setComiss(await fetchComiss(user.id));
 
-      // SRS schedules. If the user has attempt history but no cards yet
-      // (account predates SRS), seed cards from Elo + history once. `null`
-      // means the fetch errored — skip so a transient failure can't re-seed.
-      const serverSrs = await fetchSrs(user.id);
-      if (serverSrs === null) return;
-      if (Object.keys(serverSrs).length === 0 && serverProgress) {
-        const now = Date.now();
-        const seeded: Record<string, SrsCard> = {};
-        for (const p of Object.values(serverProgress)) {
-          for (const pt of ['country', 'capital'] as const) {
-            const ability = pt === 'country'
-              ? serverStats?.countryAbility ?? DEFAULT_ABILITY
-              : serverStats?.capitalAbility ?? DEFAULT_ABILITY;
-            const card = seedCardFromHistory(p, pt, ability, now);
-            if (card) seeded[srsKey(card.itemId, pt)] = card;
-          }
-        }
-        setSrs(seeded);
-        bulkUpsertSrs(user.id, Object.values(seeded));
-      } else {
-        setSrs(serverSrs);
+      const stats = serverStats ?? defaultGlobalStats();
+      const history = serverProgress ?? {};
+      let cards = serverSrs;
+      if (!cards || (Object.keys(cards).length === 0 && serverProgress)) {
+        cards = seedCards(history, stats, Date.now());
+        if (srsWritable.current) void bulkUpsertSrs(user.id, Object.values(cards));
       }
+      show({ progress: history, stats, srs: cards, confusions: serverConfusions, answers: serverAnswers }, serverComiss, user.id);
     })();
+    return () => { live = false; };
   }, [user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const recordAttempt = useCallback((result: AttemptResult) => {
+  // Signed-out progress stays on this device.
+  useEffect(() => {
+    if (owner === 'guest' && !user) saveGuest({ progress, stats: globalStats, srs, confusions, answers });
+  }, [owner, user, progress, globalStats, srs, confusions, answers]);
+
+  // Returns the updated card, so study can say when the place will be back.
+  const recordAttempt = useCallback((result: AttemptResult, mode: GameMode): SrsCard | undefined => {
     const now = Date.now();
     const isCountry = result.promptType === 'country';
     const abilityKey = isCountry ? 'countryAbility' : 'capitalAbility';
@@ -292,32 +411,53 @@ export function useProgress(user: User | null = null) {
       }
 
       const next = { ...prev, [result.countryId]: updated };
-      saveProgress(next);
-      const uid = userRef.current?.id;
+      const uid = saveId();
       if (uid) upsertProgress(uid, updated);
       return next;
     });
 
     setGlobalStats(prev => {
       const nextStats: GlobalStats = { ...prev, [abilityKey]: newAbility };
-      saveGlobalStats(nextStats);
-      const uid = userRef.current?.id;
+      const uid = saveId();
       if (uid) upsertStats(uid, nextStats);
       return nextStats;
     });
 
-    // ── SRS: every graded attempt (any mode) advances the review schedule.
-    //    Uses the pre-update rating/ability, matching what the user just faced. ──
+    // ── SRS: every attempt in any mode updates the memory card. Repeats within a
+    //    sitting add nothing to it; reviewCard sees to that. Flags are the
+    //    exception: knowing a flag isn't knowing where the country is. ──
+    let card: SrsCard | undefined;
+    const uid = saveId();
+    const format = result.answerFormat ?? 'typed';
     const key = srsKey(result.countryId, result.promptType);
-    const existingCard = srsRef.current[key];
-    const card = existingCard
-      ? reviewCard(existingCard, gradeFromAttempt(result), now)
-      : createCard(result.countryId, result.promptType, itemRating, ability, now);
-    setSrs(prev => ({ ...prev, [key]: card }));
-    {
-      const uid = userRef.current?.id;
-      if (uid) upsertSrs(uid, card);
+    const existing = format === 'flag' ? undefined : srsRef.current[key];
+    if (format !== 'flag') {
+      const grade = gradeFromAttempt(result);
+      card = existing
+        ? reviewCard(existing, grade, now, scaleRef.current)
+        : createCard(result.countryId, result.promptType, itemRating, ability, grade, now, scaleRef.current);
+      const saved = card;
+      srsRef.current = { ...srsRef.current, [key]: saved };
+      setSrs(prev => ({ ...prev, [key]: saved }));
+      if (uid && srsWritable.current) upsertSrs(uid, saved);
     }
+
+    const event: AnswerEvent = {
+      itemId: result.countryId,
+      promptType: result.promptType,
+      mode,
+      format,
+      correct: result.correct,
+      hintUsed: Boolean(result.hintUsed),
+      timeMs: Math.round(result.timeTaken),
+      elapsedDays: existing ? elapsedDays(existing, now) : null,
+      stabilityBefore: existing?.stability ?? null,
+      stabilityAfter: card?.stability ?? null,
+      confusedWithId: result.confusedWithId,
+      at: now,
+    };
+    setAnswers(prev => [...prev, event].slice(-(userRef.current ? ANSWERS_KEPT.account : ANSWERS_KEPT.guest)));
+    if (uid) insertAnswers(uid, [event]);
 
     // ── Confusion graph: record which country the wrong answer was mistaken for ──
     if (result.confusedWithId) {
@@ -336,9 +476,9 @@ export function useProgress(user: User | null = null) {
         next[idx] = { ...next[idx], count: next[idx].count + 1, lastSeen: now };
         return next;
       });
-      const uid = userRef.current?.id;
       if (uid) incrementConfusion(uid, edge);
     }
+    return card;
   }, []);
 
   // Record items missed together in one session ("correlated mistakes").
@@ -366,7 +506,7 @@ export function useProgress(user: User | null = null) {
       return [...map.values()];
     });
 
-    const uid = userRef.current?.id;
+    const uid = saveId();
     if (uid) capped.forEach(([a, b]) => incrementComiss(uid, a, b));
   }, []);
 
@@ -394,8 +534,7 @@ export function useProgress(user: User | null = null) {
           },
         },
       };
-      saveGlobalStats(next);
-      const uid = userRef.current?.id;
+      const uid = saveId();
       if (uid) upsertStats(uid, next);
       return next;
     });
@@ -413,33 +552,23 @@ export function useProgress(user: User | null = null) {
           versus: { ...prevMode, sessions: prevMode.sessions + 1 },
         },
       };
-      saveGlobalStats(next);
-      const uid = userRef.current?.id;
+      const uid = saveId();
       if (uid) upsertStats(uid, next);
       return next;
     });
   }, []);
 
   const resetProgress = useCallback(() => {
-    saveProgress({});
     setProgress({});
+    setSrs({});
+    setAnswers([]);
+    setConfusions([]);
   }, []);
 
-  const getWeakCountries = useCallback(() => {
-    return Object.values(progress)
-      .filter(p => p.countryAttempts + p.capitalAttempts > 0)
-      .sort((a, b) => {
-        const ma = (getMastery(a, 'country') + getMastery(a, 'capital')) / 2;
-        const mb = (getMastery(b, 'country') + getMastery(b, 'capital')) / 2;
-        return ma - mb;
-      });
-  }, [progress]);
-
-  const srsDueCounts = useMemo(() => dueCounts(Object.values(srs)), [srs]);
-
   return {
-    progress, globalStats, confusions, comiss, srs, srsDueCounts,
-    recordAttempt, finishSession, resetProgress, getWeakCountries,
+    progress, globalStats, confusions, comiss, srs, answers,
+    ready: owner === (user?.id ?? 'guest'),
+    recordAttempt, finishSession, resetProgress,
     recordVersusResult, recordSessionMisses,
   };
 }

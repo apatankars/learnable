@@ -235,3 +235,55 @@ export function attributeConfusion(
   if (m.countryId === targetId) return undefined;
   return m.countryId;
 }
+
+// ── Strict matching, for study ───────────────────────────────────────────────
+// The quizzes forgive a lot, which is right for a race. Study has to catch
+// mistakes, so here only spelling slips pass: "Slovinia" is Slovenia, but "del"
+// isn't New Delhi and "Kingston" isn't Kingstown.
+
+const plain = (s: string): string =>
+  normalize(s).replace(/-/g, ' ').replace(/^the /, '').replace(/\s+/g, ' ').trim();
+
+// Edits apart, counting a swap of neighbouring letters as one.
+function editDistance(a: string, b: string): number {
+  const rows: number[][] = [Array.from({ length: b.length + 1 }, (_, j) => j)];
+  for (let i = 1; i <= a.length; i++) {
+    rows[i] = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let best = Math.min(rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) best = Math.min(best, rows[i - 2][j - 2] + 1);
+      rows[i][j] = best;
+    }
+  }
+  return rows[a.length][b.length];
+}
+
+const slipsAllowed = (length: number): number => (length <= 4 ? 0 : length <= 7 ? 1 : 2);
+
+export interface StrictMatch {
+  tier: MatchTier;
+  mistakenFor?: string; // id of the place the answer actually names
+}
+
+export function matchStrict(input: string, answer: 'name' | 'capital', targetId: string, topic?: Topic): StrictMatch {
+  const typed = plain(input);
+  if (!typed) return { tier: 'wrong' };
+  let target = Infinity;
+  let other = Infinity;
+  let otherId: string | undefined;
+  for (const entry of getDataset(topic).entries) {
+    const accepted = answer === 'name' ? [entry.name, ...entry.altNames] : [entry.capital, ...entry.altCapitals];
+    for (const word of accepted.map(plain)) {
+      if (Math.abs(word.length - typed.length) > 2) continue;
+      const distance = editDistance(typed, word);
+      if (distance > slipsAllowed(word.length)) continue;
+      if (entry.id === targetId) target = Math.min(target, distance);
+      else if (distance < other) { other = distance; otherId = entry.id; }
+    }
+  }
+  if (target === 0) return { tier: 'correct' };
+  // Nearer to somewhere else than to the answer: that's a mix-up, not a typo.
+  if (target < other) return { tier: 'fuzzy' };
+  return { tier: 'wrong', mistakenFor: otherId };
+}

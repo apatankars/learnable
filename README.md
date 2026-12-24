@@ -7,8 +7,23 @@ Learnable is a React + TypeScript geography quiz app built around a 3D globe, ad
 1. Install dependencies with `npm install`.
 2. Copy `.env.example` to `.env.local`.
 3. Fill in `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` from your Supabase project.
-4. Apply the SQL in [supabase/leaderboard.sql](supabase/leaderboard.sql) and [supabase/versus.sql](supabase/versus.sql).
+4. Apply the SQL in [supabase/](supabase/), in this order: `leaderboard.sql`, `versus.sql`, `account_stats.sql`, `adaptive.sql`, `srs.sql`, `answers.sql`.
 5. Start the app with `npm run dev`.
+
+## How learning works
+
+A correct answer is only worth as much as the risk that it would have been forgotten, so repeating something in one sitting earns nothing. Intervals grow only when a place is recalled after a real gap, and nothing is ever finished: everything returns within 90 days.
+
+- **Today** mixes reviews that are due, open mistakes, spot checks on places that aren't due, and new places. Everything is asked cold first. A miss is corrected, then has to be recalled twice more with other questions in between.
+- **Fix mistakes** drills places missed in any mode, along with whatever they get mixed up with. A mistake stays open until it survives about a week.
+- **Memory check** is a test with no hints and no feedback until the end.
+
+Where to look:
+
+- `src/lib/srs.ts` is the memory model: forgetting curve, scheduling, and fitting intervals to the person.
+- `src/lib/studySession.ts` decides what a session contains and what to ask next.
+- `src/lib/insights.ts` turns the cards and the answer log into the account page.
+- `src/lib/study.test.ts` tests all three, including a simulated two months of study.
 
 ## The map
 
@@ -20,6 +35,7 @@ The globe is a vector map drawn by MapLibre GL, so it stays sharp at any zoom. I
 
 ## Verification
 
+- `npm test`
 - `npm run build`
 - `npm run lint`
 

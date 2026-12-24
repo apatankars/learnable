@@ -9,17 +9,19 @@ import {
   loadAccountModule,
   loadGameViewModule,
   loadLeaderboardViewModule,
+  loadStudyViewModule,
   loadVersusGameViewModule,
   loadVersusLobbyModule,
   warmAppViews,
 } from './lib/preload';
-import type { GameSettings } from './types';
+import type { GameMode, GameSettings, StudyMode } from './types';
 
-type View = 'home' | 'game' | 'account' | 'leaderboard' | 'versus-lobby' | 'facts';
+type View = 'home' | 'game' | 'study' | 'account' | 'leaderboard' | 'versus-lobby' | 'facts';
 import { useVersusMultiplayer } from './hooks/useVersusMultiplayer';
 import { buildQueue } from './hooks/useGameEngine';
 
 const GameView = lazy(() => loadGameViewModule().then((module) => ({ default: module.GameView })));
+const StudyView = lazy(() => loadStudyViewModule().then((module) => ({ default: module.StudyView })));
 const AccountLanding = lazy(() => loadAccountModule().then((module) => ({ default: module.AccountLanding })));
 const LeaderboardView = lazy(() => loadLeaderboardViewModule().then((module) => ({ default: module.LeaderboardView })));
 const VersusGameView = lazy(() => loadVersusGameViewModule().then((module) => ({ default: module.VersusGameView })));
@@ -27,8 +29,11 @@ const VersusLobby = lazy(() => loadVersusLobbyModule().then((module) => ({ defau
 const FactsView = lazy(() => import('./components/facts/FactsView').then((module) => ({ default: module.FactsView })));
 const JoinVersusModal = lazy(() => loadVersusLobbyModule().then((module) => ({ default: module.JoinVersusModal })));
 
+const STUDY_MODES: GameMode[] = ['daily', 'mistakes', 'check'];
+const MODES: GameMode[] = ['country', 'capital', 'both', ...STUDY_MODES, 'versus', 'facts'];
+
 const DEFAULT_SETTINGS: GameSettings = {
-  mode: 'both',
+  mode: 'daily',
   topic: 'world',
   timeLimitSeconds: 300,
   noTimeLimit: false,
@@ -46,6 +51,8 @@ function getInitialSettings(): GameSettings {
     if (!saved.noTimeLimit && saved.timeLimitSeconds !== 60 && saved.timeLimitSeconds !== 300) {
       saved.timeLimitSeconds = 300;
     }
+    // Learn, Practice and Daily review became one daily session.
+    if (!MODES.includes(saved.mode)) saved.mode = 'daily';
     saved.blindMode ??= false;
     saved.practicePrompts ??= 'both';
     saved.versusPrompts ??= 'both';
@@ -134,41 +141,24 @@ export default function App() {
       navigateTo('facts');
       return;
     }
-    if (settings.mode === 'review') {
-      // Reviews are self-paced — draining the due queue is the goal, not speed.
-      settings = { ...settings, noTimeLimit: true };
-    }
-    void loadGameViewModule();
+    const isStudy = STUDY_MODES.includes(settings.mode);
+    void (isStudy ? loadStudyViewModule() : loadGameViewModule());
     saveSettings(settings);
-    startTransition(() => {
-      setActiveSettings(settings);
-      setGameKey(k => k + 1);
-    });
     setFadedIn(false);
     setTimeout(() => {
-      startTransition(() => setView('game'));
+      // All together, so the view on its way out never sees the new settings.
+      startTransition(() => {
+        setActiveSettings(settings);
+        setGameKey(k => k + 1);
+        setView(isStudy ? 'study' : 'game');
+      });
       setFadedIn(true);
     }, 160);
   }, [navigateTo, user, versusEmoji, versusHook]);
 
-  const handlePractice = useCallback(() => {
-    void loadGameViewModule();
-    const practiceSettings: GameSettings = {
-      ...activeSettings,
-      mode: 'practice',
-      noTimeLimit: true,
-    };
-    saveSettings(practiceSettings);
-    startTransition(() => {
-      setActiveSettings(practiceSettings);
-      setGameKey(k => k + 1);
-    });
-    setFadedIn(false);
-    setTimeout(() => {
-      startTransition(() => setView('game'));
-      setFadedIn(true);
-    }, 160);
-  }, [activeSettings]);
+  const handleStudy = useCallback((mode: StudyMode) => {
+    handleStart({ ...activeSettings, mode });
+  }, [activeSettings, handleStart]);
 
   if (authLoading) {
     return (
@@ -183,7 +173,6 @@ export default function App() {
       {view === 'home' && (
         <HomeScreen
           defaultSettings={activeSettings}
-          globalStats={progress.globalStats}
           personalBests={personalBests}
           user={user}
           onStart={handleStart}
@@ -200,8 +189,8 @@ export default function App() {
           }}
           versusEmoji={versusEmoji}
           onVersusEmojiChange={setVersusEmoji}
-          dueToday={progress.srsDueCounts.today}
-          progressData={progress.progress}
+          srs={progress.srs}
+          ready={progress.ready}
         />
       )}
 
@@ -216,10 +205,23 @@ export default function App() {
             onPlayAgain={() => handleStart(activeSettings)}
             onViewProgress={() => navigateTo('account')}
             onViewLeaderboard={() => navigateTo('leaderboard')}
-            onPractice={handlePractice}
+            onFixMistakes={() => handleStudy('mistakes')}
             progress={progress}
             user={user}
             onSubmitScore={(score) => submitSessionScore(score, activeSettings)}
+          />
+        </Suspense>
+      )}
+
+      {view === 'study' && (
+        <Suspense fallback={<FullscreenFallback label="Loading…" />}>
+          <StudyView
+            key={gameKey}
+            settings={activeSettings}
+            progress={progress}
+            onBackToMenu={() => navigateTo('home')}
+            onViewProgress={() => navigateTo('account')}
+            onStart={handleStudy}
           />
         </Suspense>
       )}
@@ -240,6 +242,7 @@ export default function App() {
             confusions={progress.confusions}
             comiss={progress.comiss}
             srs={progress.srs}
+            answers={progress.answers}
             onBack={() => navigateTo('home')}
             onReset={progress.resetProgress}
             onSignIn={() => setShowAuth(true)}

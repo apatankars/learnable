@@ -6,16 +6,16 @@ import { Icon } from '../ui/Icon';
 import { Segmented } from '../ui/Segmented';
 import { Stage } from '../ui/Stage';
 import { getTimeMode } from '../../lib/leaderboard';
+import { getDataset } from '../../lib/dataset';
 import { loadGlobeMapModule } from '../../lib/preload';
-import { learnPoolCounts } from '../../lib/learnScope';
-import { getMastery } from '../../lib/progressStorage';
-import type { CountryColorState, CountryProgress, GameMode, GameSettings, GlobalStats, Topic } from '../../types';
+import { memoryState } from '../../lib/srs';
+import { studyCounts } from '../../lib/studySession';
+import type { CountryColorState, GameMode, GameSettings, SrsCard, StudyMode, Topic } from '../../types';
 
 const OrbisGlobe = lazy(() => loadGlobeMapModule().then((module) => ({ default: module.GlobeMap })));
 
 interface HomeScreenProps {
   defaultSettings: GameSettings;
-  globalStats: GlobalStats;
   personalBests: Record<string, number>;
   user: User | null;
   onStart: (settings: GameSettings) => void;
@@ -26,8 +26,8 @@ interface HomeScreenProps {
   onVersusMode: () => void;
   versusEmoji: string;
   onVersusEmojiChange: (emoji: string) => void;
-  dueToday?: number;
-  progressData?: Record<string, CountryProgress>;
+  srs: Record<string, SrsCard>;
+  ready: boolean; // saved progress has loaded, so a session can be planned
 }
 
 const VERSUS_EMOJI = ['🌍', '🦊', '🐼', '🦁', '🐸', '🦉', '🐙', '🐯', '🐻', '🦄', '🐱', '🐶', '🦋', '🐵'];
@@ -35,22 +35,24 @@ const VERSUS_EMOJI = ['🌍', '🦊', '🐼', '🦁', '🐸', '🦉', '🐙', '�
 type QuizMode = 'country' | 'capital' | 'both';
 const isQuiz = (mode: GameMode): mode is QuizMode => mode === 'country' || mode === 'capital' || mode === 'both';
 
-const STUDY: { id: GameMode; label: string; desc: string; account?: boolean }[] = [
-  { id: 'learn', label: 'Learn', desc: 'Meet new places, then get tested on them', account: true },
-  { id: 'review', label: 'Daily review', desc: 'Catch places just before you forget them', account: true },
-  { id: 'practice', label: 'Practice', desc: 'Drill the ones you miss most', account: true },
+const STUDY: { id: StudyMode; label: string; desc: string }[] = [
+  { id: 'daily', label: 'Today', desc: 'What’s fading, what you got wrong and a few new places' },
+  { id: 'mistakes', label: 'Fix mistakes', desc: 'Drill what you miss and what you mix it up with' },
+  { id: 'check', label: 'Memory check', desc: 'No hints, no feedback until the end: see what stuck' },
+];
+const isStudy = (mode: GameMode): mode is StudyMode => STUDY.some((m) => m.id === mode);
+
+const MORE: { id: GameMode; label: string; desc: string; account?: boolean }[] = [
   { id: 'facts', label: 'Facts', desc: 'Population, language and a good story' },
   { id: 'versus', label: 'Versus', desc: 'Race a friend on the same questions', account: true },
 ];
-
-const KNOWN = 0.6;
 
 // Settings open below the fold, so bring them into view.
 const scrollToSettings = (el: HTMLElement | null) => el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
 
 export function HomeScreen({
-  defaultSettings, globalStats, personalBests, user, onStart, onViewProgress, onViewLeaderboard,
-  onSignIn, onSignOut, onVersusMode, versusEmoji, onVersusEmojiChange, dueToday = 0, progressData,
+  defaultSettings, personalBests, user, onStart, onViewProgress, onViewLeaderboard,
+  onSignIn, onSignOut, onVersusMode, versusEmoji, onVersusEmojiChange, srs, ready,
 }: HomeScreenProps) {
   const [settings, setSettings] = useState<GameSettings>(defaultSettings);
   const [showSettings, setShowSettings] = useState(false);
@@ -59,45 +61,78 @@ export function HomeScreen({
   const mode = settings.mode;
 
   const quizLabels: Record<QuizMode, string> = { country: isUs ? 'States' : 'Countries', capital: 'Capitals', both: 'Both' };
-  const placeNoun = (n: number) => (isUs ? (n === 1 ? 'state' : 'states') : (n === 1 ? 'country' : 'countries'));
 
-  const learnCounts = useMemo(
-    () => (mode === 'learn' && progressData ? learnPoolCounts(settings, progressData) : null),
-    [mode, settings, progressData],
-  );
+  const counts = useMemo(() => studyCounts(settings, srs), [settings, srs]);
   const best = isQuiz(mode)
     ? personalBests[`${mode}_${getTimeMode(settings.timeLimitSeconds, settings.noTimeLimit)}`]
     : undefined;
 
-  // The globe on the menu is your progress: every country you know is coloured in.
-  const known = useMemo(() => {
-    const map: Record<string, CountryColorState> = {};
-    for (const p of Object.values(progressData ?? {})) {
-      if (getMastery(p, 'country') >= KNOWN) map[p.countryId] = 'correct';
+  // The globe on the menu is your memory as it stands today: green where a place
+  // is holding, amber where it's still being learned or has started to fade.
+  const { memory, holding, fading } = useMemo(() => {
+    const memory: Record<string, CountryColorState> = {};
+    let holding = 0;
+    let fading = 0;
+    for (const card of Object.values(srs)) {
+      if (card.promptType !== 'country' || !getDataset('world').byId.has(card.itemId)) continue;
+      const state = memoryState(card);
+      memory[card.itemId] = state === 'holding' ? 'correct' : 'skipped';
+      if (state === 'holding') holding++;
+      if (state === 'fading') fading++;
     }
-    return map;
-  }, [progressData]);
-  const knownCount = Object.keys(known).length;
+    return { memory, holding, fading };
+  }, [srs]);
+  const intro = holding > 0
+    ? `${holding} ${holding === 1 ? 'country is' : 'countries are'} holding in your memory, in green.${fading > 0 ? ` ${fading} ${fading === 1 ? 'is' : 'are'} fading.` : ''}`
+    : Object.keys(memory).length > 0 ? 'Amber countries are still settling in. They turn green once you’ve remembered them for a week.'
+    : 'Learn where every country is, even the tiny ones, and still know next year.';
 
-  const summary = [
-    mode === 'review' || settings.noTimeLimit ? 'No time limit' : settings.timeLimitSeconds === 60 ? '1 minute' : '5 minutes',
-    settings.regionFilter.length ? settings.regionFilter.join(', ') : isUs ? 'all regions' : 'whole world',
-    ...(mode === 'versus' || mode === 'learn' ? [] : [{
+  const badge: Record<StudyMode, string | null> = {
+    daily: counts.due > 0 ? `${counts.due} due` : counts.seen > 0 ? 'Caught up' : null,
+    mistakes: counts.mistakes > 0 ? `${counts.mistakes} open` : counts.seen > 0 ? 'None open' : null,
+    check: null,
+  };
+
+  const region = settings.regionFilter.length ? settings.regionFilter.join(', ') : isUs ? 'all regions' : 'whole world';
+  const asks = settings.practicePrompts ?? 'both';
+  const summary = (isStudy(mode) ? [
+    `Up to ${settings.studySize ?? 20} places`,
+    asks === 'both' ? `${isUs ? 'states' : 'countries'} and capitals` : quizLabels[asks].toLowerCase(),
+    region,
+  ] : [
+    settings.noTimeLimit ? 'No time limit' : settings.timeLimitSeconds === 60 ? '1 minute' : '5 minutes',
+    region,
+    ...(mode === 'versus' ? [] : [{
       typed: 'typed answers', locate: 'find it on the map', flag: 'name the flag', mixed: 'mixed questions',
     }[settings.answerFormats ?? 'typed']]),
-  ].join(', ');
+  ]).join(', ');
 
-  const startLabel = isQuiz(mode) ? `Start ${mode === 'both' ? 'quiz' : quizLabels[mode].toLowerCase()}`
-    : mode === 'review' ? 'Start review'
-    : mode === 'facts' ? 'Explore facts'
-    : mode === 'practice' ? 'Start practice' : 'Start learning';
+  const startLabel = !ready ? 'Loading your progress'
+    : isQuiz(mode) ? `Start ${mode === 'both' ? 'quiz' : quizLabels[mode].toLowerCase()}`
+    : mode === 'daily' ? (counts.seen > 0 ? 'Start today’s session' : 'Start learning')
+    : mode === 'mistakes' ? 'Fix mistakes'
+    : mode === 'check' ? 'Check my memory' : 'Explore facts';
+
+  const modeRow = (m: { id: GameMode; label: string; desc: string; account?: boolean }, note?: string | null) => (
+    <li key={m.id}>
+      <button
+        type="button"
+        className="mode-row"
+        aria-pressed={mode === m.id}
+        onClick={() => (m.account && !user ? onSignIn() : setSettings((s) => ({ ...s, mode: m.id })))}
+      >
+        <span><b>{m.label}</b>{m.desc}</span>
+        {m.account && !user ? <em>Sign in</em> : note ? <em>{note}</em> : null}
+      </button>
+    </li>
+  );
 
   return (
     <Stage
       layout="home"
       map={(padding) => (
         <Suspense fallback={null}>
-          <OrbisGlobe decorative colorMap={known} padding={padding} />
+          <OrbisGlobe decorative colorMap={memory} padding={padding} />
         </Suspense>
       )}
     >
@@ -117,10 +152,7 @@ export function HomeScreen({
         </div>
       </header>
       <p className="mt-2 text-lg" style={{ color: 'var(--text-2)' }}>
-        {knownCount > 0
-          ? `You know ${knownCount} ${knownCount === 1 ? 'country' : 'countries'}. They’re green on the globe.`
-          : 'Learn where every country is, even the tiny ones.'}
-        {globalStats.bestStreak > 1 && ` Longest run: ${globalStats.bestStreak}.`}
+        {intro}
       </p>
 
       <div className="home-section">
@@ -140,6 +172,11 @@ export function HomeScreen({
       </div>
 
       <section className="home-section">
+        <h2>Study</h2>
+        <ul className="mode-list">{STUDY.map((m) => modeRow(m, badge[m.id]))}</ul>
+      </section>
+
+      <section className="home-section">
         <h2>Quiz</h2>
         <Segmented
           label="Quiz on"
@@ -149,38 +186,11 @@ export function HomeScreen({
         />
       </section>
 
-      <section className="home-section">
-        <h2>Study</h2>
-        <ul className="mode-list">
-          {STUDY.filter((m) => !isUs || (m.id !== 'facts' && m.id !== 'versus')).map((m) => (
-            <li key={m.id}>
-              <button
-                type="button"
-                className="mode-row"
-                aria-pressed={mode === m.id}
-                onClick={() => (m.account && !user ? onSignIn() : setSettings((s) => ({ ...s, mode: m.id })))}
-              >
-                <span><b>{m.label}</b>{m.desc}</span>
-                {m.account && !user ? <em>Sign in</em>
-                  : m.id === 'review' ? <em>{dueToday > 0 ? `${dueToday} due` : 'All done'}</em> : null}
-              </button>
-            </li>
-          ))}
-        </ul>
-      </section>
-
-      {learnCounts && learnCounts.remaining < learnCounts.total && (
-        <div className="mt-5">
-          <Segmented
-            label="Where to begin"
-            options={[
-              { id: 'resume', label: 'Pick up where I left off', sub: learnCounts.remaining > 0 ? `${learnCounts.remaining} ${placeNoun(learnCounts.remaining)} left` : 'All learned, refresher' },
-              { id: 'scratch', label: 'Start over', sub: `All ${learnCounts.total}` },
-            ]}
-            value={settings.learnScope ?? 'resume'}
-            onChange={(id) => setSettings((s) => ({ ...s, learnScope: id }))}
-          />
-        </div>
+      {!isUs && (
+        <section className="home-section">
+          <h2>More</h2>
+          <ul className="mode-list">{MORE.map((m) => modeRow(m))}</ul>
+        </section>
       )}
 
       {mode === 'versus' && (
@@ -223,7 +233,7 @@ export function HomeScreen({
             <button type="button" className="btn btn-lg" onClick={onVersusMode}>Join a match</button>
           </div>
         ) : (
-          <button type="button" className="btn btn-primary btn-lg w-full" onClick={() => onStart(settings)}>{startLabel}</button>
+          <button type="button" className="btn btn-primary btn-lg w-full" disabled={!ready} onClick={() => onStart(settings)}>{startLabel}</button>
         )}
       </div>
     </Stage>

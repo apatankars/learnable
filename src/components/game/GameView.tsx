@@ -2,20 +2,16 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { GlobeMap as OrbisGlobe } from './GlobeMap';
 import { UsStatesMap } from './UsStatesMap';
 import { GameOverModal } from './GameOverModal';
-import { TeachingPanel } from './TeachingPanel';
 import { Bar, Stage } from '../ui/Stage';
 import type { MapPadding } from '../ui/Stage';
 import { Icon } from '../ui/Icon';
-import type { GamePrompt, GameSettings, GlobalStats } from '../../types';
-import { useGameEngine, buildAdaptiveQueue, buildReviewQueue } from '../../hooks/useGameEngine';
-import { useLearnEngine } from '../../hooks/useLearnEngine';
-import { confusionPartners } from '../../lib/adaptive';
+import type { AttemptResult, GamePrompt, GameSettings, GlobalStats } from '../../types';
+import { useGameEngine } from '../../hooks/useGameEngine';
 import { useTimer } from '../../hooks/useTimer';
 import { useProgress } from '../../hooks/useProgress';
 import { getTimeMode } from '../../lib/leaderboard';
 import type { User } from '@supabase/supabase-js';
-import { getDataset, getBorders, normalizeTopic } from '../../lib/dataset';
-import { learnPoolCounts } from '../../lib/learnScope';
+import { getDataset, normalizeTopic } from '../../lib/dataset';
 import { pickFunFact } from '../../lib/facts';
 import { DidYouKnow } from '../facts/FactCard';
 
@@ -27,7 +23,7 @@ interface GameViewProps {
   onPlayAgain: () => void;
   onViewProgress: () => void;
   onViewLeaderboard: () => void;
-  onPractice: () => void;
+  onFixMistakes: () => void;
   progress: ReturnType<typeof useProgress>;
   user: User | null;
   onSubmitScore: (score: number) => void;
@@ -37,7 +33,6 @@ type InputState = 'idle' | 'correct' | 'fuzzy' | 'wrong';
 
 const MODE_LABELS: Record<string, string> = {
   country: 'Countries', capital: 'Capitals', both: 'Both',
-  practice: 'Practice', learn: 'Learn', review: 'Daily review',
 };
 
 const FEEDBACK_DELAY_MS = 90;
@@ -51,7 +46,7 @@ function formatTime(s: number): string {
   return `${m}:${String(sec).padStart(2, '0')}`;
 }
 
-export function GameView({ settings, globalStats, personalBests, onBackToMenu, onPlayAgain, onViewProgress, onViewLeaderboard, onPractice, progress, user, onSubmitScore }: GameViewProps) {
+export function GameView({ settings, globalStats, personalBests, onBackToMenu, onPlayAgain, onViewProgress, onViewLeaderboard, onFixMistakes, progress, user, onSubmitScore }: GameViewProps) {
   const [currentPrompt, setCurrentPrompt] = useState<GamePrompt | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<GamePrompt | null>(null);
   const [inputState, setInputState]         = useState<InputState>('idle');
@@ -62,7 +57,6 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
   const [focusToken, setFocusToken]         = useState(0);
   const [isPromptRendering, setIsPromptRendering] = useState(true);
   const [hintUsed, setHintUsed]             = useState(false);
-  const [reviewEmpty, setReviewEmpty]       = useState(false);
   // Locate mode: the wrong country that was clicked, coloured while feedback shows.
   const [locateFlash, setLocateFlash]       = useState<Record<string, import('../../types').CountryColorState>>({});
   const [hintMsg, setHintMsg]               = useState('');
@@ -104,13 +98,10 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     setIsNewBest(score > (personalBests[modeKey] ?? globalStats.bestScore));
   }, [finishSession, recordSessionMisses, onSubmitScore, personalBests, modeKey, globalStats.bestScore, settings.mode]);
 
-  const isLearnMode     = settings.mode === 'learn';
-  const standardEngine = useGameEngine(recordAttempt, handleFinish);
-  const learnEngine     = useLearnEngine(progress.progress, progress.confusions, globalStats, recordAttempt, handleFinish);
-  const engine          = isLearnMode ? learnEngine : standardEngine;
-  const { session, getFirstPrompt, submitAnswer, submitSkip, pause, resume, endGame } = engine;
+  const recordAnswer = useCallback((result: AttemptResult) => recordAttempt(result, settings.mode), [recordAttempt, settings.mode]);
+  const { session, startGame, getFirstPrompt, markShown, submitAnswer, submitLocate, submitSkip, pause, resume, endGame } =
+    useGameEngine(recordAnswer, handleFinish);
   sessionRef.current = session;
-  const acknowledgeTeaching = isLearnMode ? learnEngine.acknowledgeTeaching : () => null;
 
   const queuePromptForRender = useCallback((nextPrompt: GamePrompt | null) => {
     pendingPromptRef.current = nextPrompt;
@@ -136,15 +127,6 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
 
   const colorMap = useMemo(() => {
     const map: Record<string, import('../../types').CountryColorState> = {};
-    // Learn mode: while teaching a country, softly light up its land neighbours
-    // so it's learned in context. Painted first so any already-learned state
-    // (correct/wrong/skipped) or the teaching target itself still wins below.
-    if (session.phase === 'teaching') {
-      const teachId = (pendingPrompt ?? currentPrompt)?.countryId;
-      if (teachId) {
-        for (const nb of getBorders(topic, teachId)) map[nb] = 'neighbor';
-      }
-    }
     for (const key of session.skipped) { const [id] = key.split(':'); map[id] = 'skipped'; }
     for (const key of session.wrong)   { const [id] = key.split(':'); map[id] = 'wrong'; }
     for (const key of session.answered){ const [id] = key.split(':'); map[id] = 'correct'; }
@@ -152,15 +134,14 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     if (activePrompt?.countryId) {
       // Locate/flag prompts never highlight the target — the highlight would
       // answer the question (finding it / naming its flag's owner).
-      const hideTarget = (activePrompt.answerFormat === 'locate' || activePrompt.answerFormat === 'flag')
-        && session.phase !== 'teaching' && !showWrongFeedback;
+      const hideTarget = (activePrompt.answerFormat === 'locate' || activePrompt.answerFormat === 'flag') && !showWrongFeedback;
       if (!hideTarget) {
-        map[activePrompt.countryId] = session.phase === 'teaching' ? 'teaching' : 'current';
+        map[activePrompt.countryId] = 'current';
       }
     }
     for (const [id, state] of Object.entries(locateFlash)) map[id] = state;
     return map;
-  }, [currentPrompt, locateFlash, pendingPrompt, session.answered, session.phase, session.skipped, session.wrong, showWrongFeedback, topic]);
+  }, [currentPrompt, locateFlash, pendingPrompt, session.answered, session.skipped, session.wrong, showWrongFeedback]);
 
   const handleTimerExpire = useCallback(() => {
     endGame(session.score, session.maxStreak);
@@ -181,33 +162,16 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     pendingPromptRef.current = null;
     setCurrentPrompt(nextPrompt);
     setIsPromptRendering(false);
+    markShown();
 
     if (!settings.noTimeLimit && !timerStartedRef.current && nextPrompt && session.phase === 'playing') {
       timerStartedRef.current = true;
       startTimer();
     }
-  }, [session.phase, settings.noTimeLimit, startTimer]);
+  }, [markShown, session.phase, settings.noTimeLimit, startTimer]);
 
   useEffect(() => {
-    if (isLearnMode) {
-      learnEngine.startGame(settings);
-    } else if (settings.mode === 'practice') {
-      // Adaptive Practice: order the queue by weakness / desirable difficulty /
-      // confusion, with confusable pairs interleaved.
-      const queue = buildAdaptiveQueue(settings, progress.progress, progress.confusions, globalStats);
-      standardEngine.startGame(settings, queue);
-    } else if (settings.mode === 'review') {
-      // Daily Review: drain the cards due today, most overdue/weakest first.
-      const queue = buildReviewQueue(settings, progress.srs, progress.progress, progress.confusions, globalStats);
-      if (queue.length === 0) {
-        setReviewEmpty(true);
-      } else {
-        setQueueTotal(queue.length);
-        standardEngine.startGame(settings, queue);
-      }
-    } else {
-      standardEngine.startGame(settings);
-    }
+    startGame(settings);
   }, []); // eslint-disable-line
 
   useEffect(() => {
@@ -232,25 +196,8 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
       return true;
     }).length;
 
-    if (settings.mode === 'learn') {
-      // The bar tracks the session's actual set: on 'resume' only the countries
-      // still to learn count (falling back to the full filter when everything
-      // is already learned and the session runs as a refresher).
-      const { total, remaining } = learnPoolCounts(settings, progress.progress);
-      setQueueTotal(settings.learnScope === 'scratch' || remaining === 0 ? total : remaining);
-      return;
-    }
-    if (settings.mode === 'review') return; // set from the built queue in the start effect
-
-    const promptCount =
-      settings.mode === 'both'
-        ? 2
-        : settings.mode === 'practice'
-          ? (settings.practicePrompts === 'both' ? 2 : 1)
-          : 1;
-
-    setQueueTotal(filteredCountryCount * promptCount);
-  }, [settings]);
+    setQueueTotal(filteredCountryCount * (settings.mode === 'both' ? 2 : 1));
+  }, [countries, settings]);
 
 
   // Focus input when prompt changes (typed prompts only — locate has no input)
@@ -261,22 +208,14 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     }
   }, [currentPrompt, inputState, isPromptRendering, session.phase]);
 
-  function handleAcknowledge() {
-    const next = acknowledgeTeaching();
-    if (next) {
-      queuePromptForRender(next);
-    }
-  }
-
-  // Sprinkle facts into quiz modes (world only; Learn has its own in the
-  // teaching card). Untimed sessions get one after every answer; timed ones
+  // Sprinkle facts into quiz modes (world only). Untimed sessions get one after every answer; timed ones
   // only after a miss, when a memorable hook helps most and costs least.
   const showFactFor = useCallback((countryId: string, missed: boolean) => {
-    if (topic !== 'world' || isLearnMode) return;
+    if (topic !== 'world') return;
     if (!settings.noTimeLimit && !missed) return;
     const text = pickFunFact(countryId, factSaltRef.current++);
     setRecentFact(text ? { id: countryId, text } : null);
-  }, [topic, isLearnMode, settings.noTimeLimit]);
+  }, [topic, settings.noTimeLimit]);
 
   const answerText = useCallback((prompt: GamePrompt) => {
     const entry = countryMap.get(prompt.countryId);
@@ -339,7 +278,7 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
     if (!prompt || prompt.answerFormat !== 'locate') return;
     if (session.phase !== 'playing' || isPromptRendering || showWrongFeedback) return;
 
-    const result = standardEngine.submitLocate(clickedId, prompt, session.streak, hintUsed);
+    const result = submitLocate(clickedId, prompt, session.streak, hintUsed);
     if (!result) return;
     showFactFor(prompt.countryId, result.tier === 'wrong');
 
@@ -363,7 +302,7 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
         queuePromptForRender(result.nextPrompt ?? null);
       }, FEEDBACK_DELAY_MS);
     }
-  }, [currentPrompt, session.phase, session.streak, isPromptRendering, showWrongFeedback, standardEngine, hintUsed, revealMs, queuePromptForRender, showFactFor, countryMap]);
+  }, [currentPrompt, session.phase, session.streak, isPromptRendering, showWrongFeedback, submitLocate, hintUsed, revealMs, queuePromptForRender, showFactFor, countryMap]);
 
   function handleSkip() {
     if (!currentPrompt || session.phase !== 'playing' || showWrongFeedback) return;
@@ -388,24 +327,6 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
   }
 
   const currentCountry   = currentPrompt ? countryMap.get(currentPrompt.countryId) : null;
-  const teachingConfusedWith = useMemo(() => {
-    if (!isLearnMode || !currentPrompt) return undefined;
-    const [top] = confusionPartners(progress.confusions, currentPrompt.countryId, currentPrompt.promptType);
-    return top && top.count >= 2 ? countryMap.get(top.id)?.name : undefined;
-  }, [isLearnMode, currentPrompt, progress.confusions]);
-  const teachingBorders = useMemo(() => {
-    if (!isLearnMode || !currentPrompt) return [];
-    return getBorders(topic, currentPrompt.countryId)
-      .map(id => countryMap.get(id)?.name)
-      .filter((n): n is string => Boolean(n))
-      .sort((a, b) => a.localeCompare(b));
-  }, [isLearnMode, currentPrompt, topic, countryMap]);
-  const learnedCountries = useMemo(() => {
-    if (!isLearnMode) return 0;
-    return new Set(Array.from(session.answered, key => key.split(':')[0])).size;
-  }, [isLearnMode, session.answered]);
-
-  const completed        = isLearnMode ? learnedCountries : session.totalQuestions;
   const activePrompt     = pendingPrompt ?? currentPrompt;
   const isLocate         = currentPrompt?.answerFormat === 'locate';
   const isFlag           = currentPrompt?.answerFormat === 'flag';
@@ -414,7 +335,6 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
   const mapTargetHidden  = mapLocateActive || (activePrompt?.answerFormat === 'flag' && !showWrongFeedback);
   const isPlaying        = session.phase === 'playing';
   const isPaused         = session.phase === 'paused';
-  const isTeaching       = session.phase === 'teaching' && !showWrongFeedback && inputState === 'idle';
   const isRight          = inputState === 'correct' || inputState === 'fuzzy';
 
   const question = !currentPrompt || !currentCountry ? ''
@@ -437,7 +357,7 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
   return (
     <>
       <Stage
-        layout={isTeaching ? 'sheet' : 'dock'}
+        layout="dock"
         map={(padding: MapPadding) => (isUsStates
           ? <UsStatesMap {...mapProps} padding={padding} />
           : <OrbisGlobe {...mapProps} padding={padding} freezeFocus={mapLocateActive} />)}
@@ -445,7 +365,7 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
           <Bar
             title={isUsStates && settings.mode === 'country' ? 'US states' : MODE_LABELS[settings.mode] ?? settings.mode}
             onBack={onBackToMenu}
-            progress={reviewEmpty ? undefined : { done: completed, total: queueTotal }}
+            progress={{ done: session.totalQuestions, total: queueTotal }}
           >
             {session.streak > 1 && <span className="bar-stat"><strong>{session.streak}</strong> in a row</span>}
             <span className="bar-stat"><strong>{session.score.toLocaleString()}</strong> pts</span>
@@ -459,29 +379,14 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
                 <Icon name="pause" />
               </button>
             )}
-            <button type="button" className="btn btn-plain" onClick={handleEnd} disabled={!isPlaying && !isTeaching}>Finish</button>
+            <button type="button" className="btn btn-plain" onClick={handleEnd} disabled={!isPlaying}>Finish</button>
           </Bar>
         )}
         aside={factCountry && recentFact
           ? <DidYouKnow key={recentFact.text} country={factCountry} fact={recentFact.text} />
           : undefined}
       >
-        {reviewEmpty ? (
-          <div className="flex flex-col items-start gap-3 pb-3">
-            <h2 className="text-2xl">Nothing to review today</h2>
-            <p>You’re caught up. Come back tomorrow, or learn somewhere new now.</p>
-            <button type="button" className="btn btn-primary" onClick={onBackToMenu}>Back to menu</button>
-          </div>
-        ) : isTeaching && currentCountry && currentPrompt ? (
-          <TeachingPanel
-            country={currentCountry}
-            promptType={currentPrompt.promptType}
-            confusedWith={teachingConfusedWith}
-            borders={topic === 'world' ? teachingBorders : undefined}
-            showFacts={topic === 'world'}
-            onAcknowledge={handleAcknowledge}
-          />
-        ) : currentPrompt ? (
+        {currentPrompt ? (
           <>
             <div className="ask">
               {isFlag && currentCountry?.alpha2 && (
@@ -549,7 +454,7 @@ export function GameView({ settings, globalStats, personalBests, onBackToMenu, o
           isNewBest={isNewBest}
           missed={[...new Set([...session.wrong, ...session.skipped].map((key) => key.split(':')[0]))]
             .map((id) => countryMap.get(id)?.name).filter((n): n is string => Boolean(n))}
-          onPractice={onPractice}
+          onFixMistakes={onFixMistakes}
           onViewProgress={onViewProgress}
           onViewLeaderboard={onViewLeaderboard}
           onPlayAgain={onPlayAgain}
