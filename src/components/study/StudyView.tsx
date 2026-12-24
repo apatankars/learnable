@@ -23,7 +23,7 @@ interface StudyViewProps {
   onStart: (mode: StudyMode) => void;
 }
 
-const TITLES: Record<StudyMode, string> = { daily: 'Today', mistakes: 'Fix mistakes', check: 'Memory check' };
+const TITLES: Record<StudyMode, string> = { daily: 'Today', learn: 'Learn', practice: 'Practice', mistakes: 'Fix mistakes', check: 'Memory check' };
 const FEEDBACK_MS = 90;
 
 interface Miss { given: string; mixedUpWith?: string }
@@ -41,7 +41,7 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
     settings.studyFormats !== 'typed',
   ));
   const [prompt, setPrompt] = useState<StudyPrompt | null>(null);
-  const [phase, setPhase] = useState<'asking' | 'accepted' | 'corrected' | 'finished'>('asking');
+  const [phase, setPhase] = useState<'asking' | 'lesson' | 'accepted' | 'corrected' | 'finished'>('asking');
   const [miss, setMiss] = useState<Miss | null>(null);
   const [feedback, setFeedback] = useState<{ name: string; note: string } | null>(null);
   const [hint, setHint] = useState('');
@@ -55,24 +55,29 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
   const bestRun = useRef({ now: 0, best: 0 });
   const closed = useRef(false);
 
-  const advance = useCallback(() => {
-    const next = session.next();
-    setMiss(null);
-    setHint('');
-    if (inputRef.current) inputRef.current.value = '';
-    setPrompt(next);
-    if (next) {
-      setPhase('asking');
-      setShown(false);
-      setFocusToken((t) => t + 1);
-      return;
-    }
+  const finish = useCallback(() => {
     setPhase('finished');
     if (closed.current || session.outcomes.length === 0) return;
     closed.current = true;
     finishSession(0, bestRun.current.best, mode);
     recordSessionMisses(session.outcomes.filter((o) => !o.firstTry).map((o) => o.id));
   }, [session, finishSession, recordSessionMisses, mode]);
+
+  const advance = useCallback(() => {
+    if (closed.current) return;
+    const next = session.next();
+    setMiss(null);
+    setHint('');
+    if (inputRef.current) inputRef.current.value = '';
+    setPrompt(next);
+    if (next) {
+      setPhase(next.attempt === 0 ? 'lesson' : 'asking');
+      setShown(false);
+      setFocusToken((t) => t + 1);
+      return;
+    }
+    finish();
+  }, [session, finish]);
 
   const started = useRef(false);
   useEffect(() => {
@@ -109,6 +114,7 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
       pointsAwarded: 0,
       confusedWithId: mixedUpWith,
       hintUsed: Boolean(hint),
+      taught: prompt.taught,
       answerFormat: prompt.format,
     };
     const card = recordAttempt(result, mode);
@@ -129,7 +135,7 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
       }
     }
 
-    const wasNew = !before;
+    const wasNew = !before && !prompt.taught;
     session.answer({ correct, clean, mistakenFor: mixedUpWith });
 
     if (isCheck) {
@@ -177,7 +183,8 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
     inputRef.current?.focus();
   }
 
-  const corrected = phase === 'corrected';
+  const lesson = phase === 'lesson';
+  const corrected = phase === 'corrected' || lesson; // the answer is on show
   const hidden = !corrected && (prompt?.format === 'locate' || prompt?.format === 'reverse');
   const locating = prompt?.format === 'locate' && !corrected;
 
@@ -222,28 +229,29 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
           ? <UsStatesMap {...mapProps} padding={padding} />
           : <OrbisGlobe {...mapProps} padding={padding} freezeFocus={locating} />)}
         bar={(
-          <Bar title={TITLES[mode]} onBack={onBackToMenu} progress={total > 0 ? { done, total } : undefined}>
+          <Bar title={TITLES[mode]} onBack={onBackToMenu} progress={mode === 'practice' ? { done: 0, total: 0, label: `${session.outcomes.length} practiced` } : total > 0 ? { done, total } : undefined}>
             {repairing > 0 && <span className="bar-stat"><strong>{repairing}</strong> to repair</span>}
+            <button type="button" className="btn btn-plain" onClick={finish} disabled={phase === 'finished'}>Finish</button>
           </Bar>
         )}
       >
-        {phase === 'finished' ? null : corrected && country && prompt && miss ? (
+        {phase === 'finished' ? null : corrected && country && prompt ? (
           <CorrectionPanel
             key={focusToken}
             country={country}
             promptType={prompt.promptType}
-            given={miss.given}
-            mixedUpWith={miss.mixedUpWith ? byId.get(miss.mixedUpWith) : undefined}
+            given={miss?.given ?? ''}
+            mixedUpWith={miss?.mixedUpWith ? byId.get(miss.mixedUpWith) : undefined}
             borders={borders}
             answeredName={answersName}
-            isNew={prompt.kind === 'new' && prompt.attempt === 1}
-            onContinue={advance}
+            isNew={lesson || (prompt.kind === 'new' && prompt.attempt === 1 && !prompt.taught)}
+            onContinue={() => { if (lesson) session.finishLesson(); advance(); }}
           />
         ) : prompt && country ? (
           <>
             <div className="ask">
               <h2>{question}</h2>
-              {prompt.kind === 'new' && prompt.attempt === 1 && !isCheck && <span className="chip">New</span>}
+              {prompt.kind === 'new' && prompt.attempt === 1 && !prompt.taught && !isCheck && <span className="chip">New</span>}
               {prompt.kind === 'check' && !isCheck && <span className="chip">Spot check</span>}
             </div>
 
@@ -274,7 +282,7 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
                   : isCheck ? 'You’ll see how you did at the end.'
                   : feedback ? <><strong>{feedback.name}.</strong> {feedback.note}</>
                   : locating ? 'Pick it on the map.'
-                  : prompt.kind === 'new' ? 'Take a guess. Even a wrong one helps it stick.' : null}
+                  : prompt.kind === 'new' && prompt.attempt === 1 && !prompt.taught ? 'Take a guess. Even a wrong one helps it stick.' : null}
               </p>
               {!isCheck && (
                 <button type="button" className="btn btn-plain" onMouseDown={(e) => e.preventDefault()} onClick={showHint} disabled={Boolean(hint) || busy}>Hint</button>

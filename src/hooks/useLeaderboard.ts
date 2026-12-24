@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import type { User } from '@supabase/supabase-js';
 import { submitScore, fetchPersonalBests, getTimeMode } from '../lib/leaderboard';
+import { isStudyMode } from '../lib/studySession';
 import type { GameSettings } from '../types';
 
 export function useLeaderboard(user: User | null) {
@@ -16,7 +17,7 @@ export function useLeaderboard(user: User | null) {
   const submitSessionScore = useCallback(async (score: number, settings: GameSettings) => {
     const u = userRef.current;
     if (!u || score <= 0) return;
-    if (settings.mode === 'daily' || settings.mode === 'mistakes' || settings.mode === 'check') return;
+    if (isStudyMode(settings.mode)) return;
     const timeMode = getTimeMode(settings.timeLimitSeconds, settings.noTimeLimit);
     const key = `${settings.mode}_${timeMode}`;
     setPersonalBests(prev => {

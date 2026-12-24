@@ -19,6 +19,8 @@ interface StudySummaryProps {
 
 const EMPTY: Record<StudyMode, [string, string]> = {
   daily: ['Nothing left for today', 'You’ve been over everything here. Leaving a gap is what makes it stick, so come back tomorrow.'],
+  learn: ['Nothing new to learn here', 'You’ve met every place in this selection. Pick another region, or practice the ones you know.'],
+  practice: ['Nothing practiced yet', 'Answer a few questions and they’ll be summed up here.'],
   mistakes: ['No open mistakes', 'Places you miss, in any mode, collect here until you recall them after a week’s gap.'],
   check: ['Nothing to check yet', 'You’ve answered everything here today, so a check would only test your short-term memory. Try again tomorrow.'],
 };
@@ -35,7 +37,9 @@ export function StudySummary({
 
   // A check leaves its misses open, so fix them next. The other modes repair as
   // they go; drilling again straight after would only be cramming.
-  const next: StudyMode | null = mode === 'check' && missed.length > 0 ? 'mistakes' : canContinue ? 'daily' : null;
+  const next: StudyMode | null = mode === 'check' && missed.length > 0 ? 'mistakes'
+    : mode === 'practice' ? 'practice'
+    : mode === 'learn' && counts.unseen > 0 ? 'learn' : canContinue ? 'daily' : null;
 
   return (
     <div className="overlay" role="dialog" aria-modal="true" aria-label={empty ? EMPTY[mode][0] : 'Session finished'}>
@@ -87,7 +91,7 @@ export function StudySummary({
         <div className="mt-6 grid gap-2">
           {next && (
             <button type="button" className="btn btn-primary btn-lg" onClick={() => onStart(next)} autoFocus>
-              {next === 'mistakes' ? 'Fix these now' : mode === 'daily' ? 'Keep going' : 'Study for today'}
+              {next === 'mistakes' ? 'Fix these now' : next === 'learn' ? 'Learn more' : next === 'practice' ? 'Practice again' : mode === 'daily' ? 'Keep going' : 'Study for today'}
             </button>
           )}
           <button type="button" className={`btn ${next ? '' : 'btn-primary btn-lg'}`} onClick={onBackToMenu} autoFocus={!next}>

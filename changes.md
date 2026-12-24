@@ -3,7 +3,7 @@
 ## Learning rebuilt around delayed recall
 
 - **Memory model** (`src/lib/srs.ts`): growth now depends on how likely the item was to be forgotten. Before, each quick repeat in one session multiplied stability by up to 1.5, a wrong first answer was scheduled days away, and two right answers in a row removed an item from Learn. Intervals are capped at 90 days and scaled to each person's measured recall.
-- **Modes**: Learn, Practice and Daily review are replaced by Today, Fix mistakes and Memory check (`src/lib/studySession.ts`, `src/components/study/`). They're unscored and don't need an account. Quizzes and Versus are unchanged, and their misses feed Fix mistakes.
+- **Modes**: Daily review is now Today, Learn and Practice are rebuilt on the new model, and Fix mistakes and Memory check are new (`src/lib/studySession.ts`, `src/components/study/`). They're unscored and don't need an account. Quizzes and Versus are unchanged, and their misses feed Fix mistakes.
 - **Study answers are matched strictly**: typos pass, but "Kingston" for Kingstown or "del" for New Delhi don't. Quizzes stay lenient.
 - **Flag answers no longer move the country's memory card.** Answer times now start when a quiz question appears, not while the last correction is up.
 - **Every answer is logged** (`supabase/answers.sql`, **run it manually**): mode, question type, time, gap since last seen, and memory strength before and after.

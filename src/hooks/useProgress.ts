@@ -435,7 +435,7 @@ export function useProgress(user: User | null = null) {
       const grade = gradeFromAttempt(result);
       card = existing
         ? reviewCard(existing, grade, now, scaleRef.current)
-        : createCard(result.countryId, result.promptType, itemRating, ability, grade, now, scaleRef.current);
+        : createCard(result.countryId, result.promptType, itemRating, ability, grade, now, scaleRef.current, result.taught);
       const saved = card;
       srsRef.current = { ...srsRef.current, [key]: saved };
       setSrs(prev => ({ ...prev, [key]: saved }));

@@ -15,6 +15,8 @@ Learnable is a React + TypeScript geography quiz app built around a 3D globe, ad
 A correct answer is only worth as much as the risk that it would have been forgotten, so repeating something in one sitting earns nothing. Intervals grow only when a place is recalled after a real gap, and nothing is ever finished: everything returns within 90 days.
 
 - **Today** mixes reviews that are due, open mistakes, spot checks on places that aren't due, and new places. Everything is asked cold first. A miss is corrected, then has to be recalled twice more with other questions in between.
+- **Learn** shows new places before asking about them.
+- **Practice** goes round everything you've met, weakest first, until you stop.
 - **Fix mistakes** drills places missed in any mode, along with whatever they get mixed up with. A mistake stays open until it survives about a week.
 - **Memory check** is a test with no hints and no feedback until the end.
 

@@ -9,7 +9,7 @@ import { getTimeMode } from '../../lib/leaderboard';
 import { getDataset } from '../../lib/dataset';
 import { loadGlobeMapModule } from '../../lib/preload';
 import { memoryState } from '../../lib/srs';
-import { studyCounts } from '../../lib/studySession';
+import { isStudyMode, studyCounts } from '../../lib/studySession';
 import type { CountryColorState, GameMode, GameSettings, SrsCard, StudyMode, Topic } from '../../types';
 
 const OrbisGlobe = lazy(() => loadGlobeMapModule().then((module) => ({ default: module.GlobeMap })));
@@ -37,10 +37,11 @@ const isQuiz = (mode: GameMode): mode is QuizMode => mode === 'country' || mode 
 
 const STUDY: { id: StudyMode; label: string; desc: string }[] = [
   { id: 'daily', label: 'Today', desc: 'What’s fading, what you got wrong and a few new places' },
+  { id: 'learn', label: 'Learn', desc: 'Get shown new places, then tested on them' },
+  { id: 'practice', label: 'Practice', desc: 'As long as you like, on anything you’ve met' },
   { id: 'mistakes', label: 'Fix mistakes', desc: 'Drill what you miss and what you mix it up with' },
   { id: 'check', label: 'Memory check', desc: 'No hints, no feedback until the end: see what stuck' },
 ];
-const isStudy = (mode: GameMode): mode is StudyMode => STUDY.some((m) => m.id === mode);
 
 const MORE: { id: GameMode; label: string; desc: string; account?: boolean }[] = [
   { id: 'facts', label: 'Facts', desc: 'Population, language and a good story' },
@@ -90,13 +91,15 @@ export function HomeScreen({
   const badge: Record<StudyMode, string | null> = {
     daily: counts.due > 0 ? `${counts.due} due` : counts.seen > 0 ? 'Caught up' : null,
     mistakes: counts.mistakes > 0 ? `${counts.mistakes} open` : counts.seen > 0 ? 'None open' : null,
+    learn: counts.unseen > 0 ? `${counts.unseen} new` : 'All met',
+    practice: null,
     check: null,
   };
 
   const region = settings.regionFilter.length ? settings.regionFilter.join(', ') : isUs ? 'all regions' : 'whole world';
   const asks = settings.practicePrompts ?? 'both';
-  const summary = (isStudy(mode) ? [
-    `Up to ${settings.studySize ?? 20} places`,
+  const summary = (isStudyMode(mode) ? [
+    mode === 'practice' ? 'Until you stop' : `Up to ${settings.studySize ?? 20} places`,
     asks === 'both' ? `${isUs ? 'states' : 'countries'} and capitals` : quizLabels[asks].toLowerCase(),
     region,
   ] : [
@@ -110,6 +113,8 @@ export function HomeScreen({
   const startLabel = !ready ? 'Loading your progress'
     : isQuiz(mode) ? `Start ${mode === 'both' ? 'quiz' : quizLabels[mode].toLowerCase()}`
     : mode === 'daily' ? (counts.seen > 0 ? 'Start today’s session' : 'Start learning')
+    : mode === 'learn' ? 'Learn new places'
+    : mode === 'practice' ? 'Start practice'
     : mode === 'mistakes' ? 'Fix mistakes'
     : mode === 'check' ? 'Check my memory' : 'Explore facts';
 

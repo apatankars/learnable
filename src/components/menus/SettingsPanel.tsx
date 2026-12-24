@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import type { GameSettings, QuizFormat, Topic } from '../../types';
 import { getRegions } from '../../lib/dataset';
+import { isStudyMode } from '../../lib/studySession';
 import { Segmented } from '../ui/Segmented';
 
 interface SettingsPanelProps {
@@ -31,12 +32,12 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
     ...(isUs ? [] : [{ id: 'flag' as const, label: 'Flags' }]),
     { id: 'mixed', label: 'Mixed' },
   ];
-  const isStudy = mode === 'daily' || mode === 'mistakes' || mode === 'check';
+  const isStudy = isStudyMode(mode);
   const picksPrompts = isStudy || mode === 'versus';
 
   return (
     <div className="flex flex-col gap-5">
-      {isStudy && (
+      {isStudy && mode !== 'practice' && (
         <Group title="Places per session">
           <Segmented
             label="Places per session"
