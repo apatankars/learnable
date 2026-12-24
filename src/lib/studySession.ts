@@ -1,11 +1,14 @@
 import type {
-  AnswerFormat, ConfusionEdge, CountryEntry, GameSettings, PromptType, SrsCard, StudyMode, Topic,
+  AnswerFormat, ConfusionEdge, CountryEntry, GameMode, GameSettings, PromptType, SrsCard, StudyMode, Topic,
 } from '../types';
 import { getDataset, normalizeTopic } from './dataset';
 import { confusionPartners } from './adaptive';
 import {
-  SPACED_GAP_DAYS, elapsedDays, isDue, isOpenMistake, memoryState, retrievability, srsKey,
+  SPACED_GAP_DAYS, elapsedDays, isDue, isOpenMistake, memoryState, memoryStrength, retrievability, srsKey,
 } from './srs';
+
+export const STUDY_MODES: StudyMode[] = ['daily', 'learn', 'practice', 'mistakes', 'check'];
+export const isStudyMode = (mode: GameMode): mode is StudyMode => (STUDY_MODES as GameMode[]).includes(mode);
 
 // ── Study sessions ───────────────────────────────────────────────────────────
 // planSession decides what a sitting should contain; StudySession decides what
@@ -13,7 +16,8 @@ import {
 //
 // Principles:
 //  - Everything is asked cold first, new places included. Trying before being
-//    told helps the answer stick, and skips lessons nobody needed.
+//    told helps the answer stick, and skips lessons nobody needed. Learn is
+//    the exception: there you've asked to be shown.
 //  - Right first time means done for today. Asking again would only measure
 //    short-term memory.
 //  - A miss is corrected, then must be recalled twice later in the session,
@@ -21,6 +25,8 @@ import {
 //    on later days makes it count as known.
 //  - A share of every session checks places that aren't due, so nothing is
 //    ever filed away as finished.
+//  - Practice goes on for as long as you like. It can't do harm, because
+//    repeats in one sitting don't count as knowing (see srs.ts).
 
 export type StudyKind = 'review' | 'mistake' | 'check' | 'new' | 'mixup';
 
@@ -32,7 +38,8 @@ export interface StudyItem {
 
 export interface StudyPrompt extends StudyItem {
   format: AnswerFormat;
-  attempt: number; // 1 = first time this session
+  attempt: number; // 1 = first time this session; 0 = a lesson, not a question
+  taught: boolean; // the lesson was earlier this session and this is the first question since
 }
 
 export interface StudyPlan {
@@ -155,7 +162,21 @@ export function planSession(
     return { mode, topic, items: shuffle(items, rng), spacers: [], maxNewMisses: Infinity };
   }
 
-  if (mode === 'mistakes') {
+  if (mode === 'practice') {
+    // Everything met so far, weakest first with some luck, going round and
+    // round. Early on, new places fill it out.
+    const pool = cards.map((c) => ({ item: as('review')(c), rank: memoryStrength(c, now) + rng() * 0.5 }))
+      .sort((a, b) => a.rank - b.rank).map(({ item }) => item);
+    if (pool.length < size) pool.push(...unseen.slice(0, size - pool.length));
+    return { mode, topic, items: pool, spacers: [], maxNewMisses: Infinity };
+  }
+
+  if (mode === 'learn') {
+    take(unseen, size);
+    // Nothing left to meet: go over what's still settling in.
+    take([...cards].filter((c) => memoryState(c, now) === 'learning')
+      .sort((a, b) => memoryStrength(a, now) - memoryStrength(b, now)).map(as('review')), size);
+  } else if (mode === 'mistakes') {
     const open = cards.filter(isOpenMistake)
       .sort((a, b) => Number(isDue(b, now)) - Number(isDue(a, now)) || b.lapses - a.lapses);
     // Bring in what each one gets mixed up with, so the two are told apart.
@@ -183,15 +204,19 @@ export function planSession(
 
   const spacers = notDue.filter((c) => !used.has(c.itemId) && memoryState(c, now) !== 'learning')
     .slice(0, Math.ceil(size / 4)).map(as('check'));
+  if (mode === 'learn') return { mode, topic, items, spacers, maxNewMisses: Infinity };
   return { mode, topic, items: shuffle(items, rng), spacers, maxNewMisses: NEW_MISSES[pace] };
 }
 
 // ── Running a session ────────────────────────────────────────────────────────
 
 const RECOVERIES = 2; // spaced recalls owed after a miss
+const GAP_AFTER_LESSON = 2; // other questions or lessons before a new place is asked
 const GAP_AFTER_MISS = 3; // other questions before a missed item returns…
 const GAP_AFTER_RECOVERY = 7; // …and before its second recall
 const MAX_REPAIRING = 6; // missed items in play before anything else is added
+const MAX_LEARNING = 4; // the same, for places just taught in Learn
+const PRACTICE_GAP = 8; // questions before practice returns to a place, if it can
 const MAX_MISSES = 3; // then leave it for tomorrow: more tries today won't help
 const MAX_MIXUPS = 5; // look-alikes pulled in by mistakes
 
@@ -203,6 +228,7 @@ interface Entry extends StudyItem {
   readyAt: number;
   lastFormat?: AnswerFormat;
   firstTry?: boolean;
+  taught?: boolean;
 }
 
 export interface StudyOutcome extends StudyItem {
@@ -215,6 +241,7 @@ export class StudySession {
   private waiting: Entry[];
   private repairing: Entry[] = [];
   private finished: Entry[] = [];
+  private answered = new Set<Entry>();
   private spacers: Entry[];
   private current: Entry | null = null;
   private clock = 0;
@@ -253,7 +280,7 @@ export class StudySession {
   }
 
   get outcomes(): StudyOutcome[] {
-    return [...this.finished, ...this.repairing].filter((e) => e.asked > 0).map((e) => ({
+    return [...this.answered].map((e) => ({
       id: e.id, promptType: e.promptType, kind: e.kind,
       firstTry: Boolean(e.firstTry), repaired: e.misses > 0 && e.owed === 0,
     }));
@@ -264,10 +291,23 @@ export class StudySession {
     if (!entry) { this.current = null; return null; }
     this.current = entry;
     this.clock++;
-    entry.asked++;
     entry.lastAsked = this.clock;
+    if (this.plan.mode === 'learn' && entry.kind === 'new' && !entry.taught) {
+      return { id: entry.id, promptType: entry.promptType, kind: entry.kind, format: 'typed', attempt: 0, taught: false };
+    }
+    entry.asked++;
     entry.lastFormat = this.formatFor(entry);
-    return { id: entry.id, promptType: entry.promptType, kind: entry.kind, format: entry.lastFormat, attempt: entry.asked };
+    return { id: entry.id, promptType: entry.promptType, kind: entry.kind, format: entry.lastFormat, attempt: entry.asked, taught: Boolean(entry.taught) && entry.asked === 1 };
+  }
+
+  // The lesson has been read; ask about it once something else has come between.
+  finishLesson(): void {
+    const entry = this.current;
+    if (!entry) return;
+    this.current = null;
+    entry.taught = true;
+    entry.owed = RECOVERIES;
+    this.hold(entry, GAP_AFTER_LESSON);
   }
 
   // `clean` is false when a hint did part of the work.
@@ -276,6 +316,7 @@ export class StudySession {
     if (!entry) return;
     this.current = null;
     entry.firstTry ??= correct && clean;
+    this.answered.add(entry);
 
     // A memory check only measures; repair happens afterwards.
     if (this.plan.mode === 'check') { this.finished.push(entry); return; }
@@ -297,7 +338,14 @@ export class StudySession {
 
   private finish(entry: Entry) {
     this.repairing = this.repairing.filter((e) => e !== entry);
-    this.finished.push(entry);
+    if (this.plan.mode === 'practice') {
+      // Back of the line for another go later.
+      entry.owed = 1;
+      entry.misses = 0;
+      this.waiting.push(entry);
+    } else {
+      this.finished.push(entry);
+    }
   }
 
   private hold(entry: Entry, gap: number) {
@@ -323,11 +371,20 @@ export class StudySession {
     if (repairs.length && repairs[0].readyAt <= this.clock) return repairs[0];
 
     // With this many in play they space each other out.
-    if (repairs.length >= MAX_REPAIRING) {
-      const rested = repairs.find((e) => this.clock - e.lastAsked >= GAP_AFTER_MISS);
+    if (repairs.length >= (this.plan.mode === 'learn' ? MAX_LEARNING : MAX_REPAIRING)) {
+      const rested = repairs.find((e) => this.clock - e.lastAsked >= GAP_AFTER_LESSON);
       if (rested) return rested;
     }
-    if (this.waiting.length) return this.waiting.shift()!;
+    if (this.plan.mode === 'practice') {
+      // Not the same place again too soon, even as a different question.
+      for (const gap of [PRACTICE_GAP, 2]) {
+        const recent = new Set([...this.waiting, ...this.repairing].filter((e) => this.clock - e.lastAsked < gap).map((e) => e.id));
+        const index = this.waiting.findIndex((e) => !recent.has(e.id));
+        if (index !== -1) return this.waiting.splice(index, 1)[0];
+      }
+    } else if (this.waiting.length) {
+      return this.waiting.shift()!;
+    }
 
     if (repairs.length) {
       const spacer = this.spacers.shift();

@@ -14,6 +14,7 @@ import {
   loadVersusLobbyModule,
   warmAppViews,
 } from './lib/preload';
+import { STUDY_MODES, isStudyMode } from './lib/studySession';
 import type { GameMode, GameSettings, StudyMode } from './types';
 
 type View = 'home' | 'game' | 'study' | 'account' | 'leaderboard' | 'versus-lobby' | 'facts';
@@ -29,7 +30,6 @@ const VersusLobby = lazy(() => loadVersusLobbyModule().then((module) => ({ defau
 const FactsView = lazy(() => import('./components/facts/FactsView').then((module) => ({ default: module.FactsView })));
 const JoinVersusModal = lazy(() => loadVersusLobbyModule().then((module) => ({ default: module.JoinVersusModal })));
 
-const STUDY_MODES: GameMode[] = ['daily', 'mistakes', 'check'];
 const MODES: GameMode[] = ['country', 'capital', 'both', ...STUDY_MODES, 'versus', 'facts'];
 
 const DEFAULT_SETTINGS: GameSettings = {
@@ -51,7 +51,7 @@ function getInitialSettings(): GameSettings {
     if (!saved.noTimeLimit && saved.timeLimitSeconds !== 60 && saved.timeLimitSeconds !== 300) {
       saved.timeLimitSeconds = 300;
     }
-    // Learn, Practice and Daily review became one daily session.
+    // Daily review is now Today.
     if (!MODES.includes(saved.mode)) saved.mode = 'daily';
     saved.blindMode ??= false;
     saved.practicePrompts ??= 'both';
@@ -141,7 +141,7 @@ export default function App() {
       navigateTo('facts');
       return;
     }
-    const isStudy = STUDY_MODES.includes(settings.mode);
+    const isStudy = isStudyMode(settings.mode);
     void (isStudy ? loadStudyViewModule() : loadGameViewModule());
     saveSettings(settings);
     setFadedIn(false);

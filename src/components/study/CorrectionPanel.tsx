@@ -17,7 +17,8 @@ interface CorrectionPanelProps {
 // Ignore the tail of the key press that submitted the answer.
 const GUARD_MS = 450;
 
-// Shown after a miss, until dismissed: a correction only works if it's read.
+// Shown after a miss, or as the lesson in Learn. It stays until dismissed: it
+// only works if it's read.
 export function CorrectionPanel({ country, promptType, given, mixedUpWith, borders, answeredName, isNew, onContinue }: CorrectionPanelProps) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const shownAt = useRef(0);
@@ -76,7 +77,7 @@ export function CorrectionPanel({ country, promptType, given, mixedUpWith, borde
           Got it
         </button>
         <p className="mt-2 text-center text-[15px] muted">
-          {isNew ? 'New to you. You’ll be asked again in a few questions.' : 'You’ll be asked again in a few questions.'}
+          {isNew ? 'New to you. You’ll be asked in a few questions.' : 'You’ll be asked again in a few questions.'}
         </p>
       </div>
     </div>

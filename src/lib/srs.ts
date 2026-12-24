@@ -89,9 +89,11 @@ export function createCard(
   grade: SrsGrade,
   now = Date.now(),
   scale = 1,
+  taught = false,
 ): SrsCard {
   const base = 8 - 6 * expectedScore(ability, itemRating);
-  const stability = FIRST_STABILITY[grade];
+  // Right after a lesson, a right answer only repeats what was on screen.
+  const stability = taught ? MIN_STABILITY_DAYS : FIRST_STABILITY[grade];
   return {
     itemId, promptType, stability,
     difficulty: clamp(base + { again: 1.5, hard: 0.5, good: 0, easy: -1 }[grade], 1, 10),

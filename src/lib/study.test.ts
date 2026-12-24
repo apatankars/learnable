@@ -107,7 +107,7 @@ function play(plan: StudyPlan, isRight: (p: StudyPrompt) => boolean, seed = 1) {
   for (let p = session.next(); p; p = session.next()) {
     const right = isRight(p);
     log.push({ ...p, right });
-    session.answer({ correct: right });
+    if (p.attempt === 0) session.finishLesson(); else session.answer({ correct: right });
     if (log.length > 500) throw new Error('session never ends');
   }
   return { log, session };
@@ -192,6 +192,50 @@ describe('running a session', () => {
       expect(new Set(log.map((p) => p.id)).size).toBeLessThanOrEqual(6);
       for (let i = 1; i < log.length; i++) expect(log[i].id).not.toBe(log[i - 1].id);
     }
+  });
+});
+
+describe('learn', () => {
+  it('shows each new place, then asks twice with something in between', () => {
+    for (let seed = 1; seed <= 50; seed++) {
+      const plan = planSession('learn', { ...settings, studySize: 10 }, {}, [], T0, seeded(seed));
+      const { log } = play(plan, () => true, seed);
+      const turns = new Map<string, number[]>();
+      log.forEach((p, i) => turns.set(p.id, [...(turns.get(p.id) ?? []), i]));
+      expect(turns.size).toBe(10);
+      for (const at of turns.values()) {
+        expect(log[at[0]].attempt).toBe(0);
+        expect(at.length).toBeGreaterThanOrEqual(2);
+        for (let i = 1; i < at.length; i++) expect(at[i] - at[i - 1]).toBeGreaterThanOrEqual(2);
+      }
+    }
+  });
+
+  it('does not mistake echoing a lesson for knowing the place', () => {
+    const c = createCard('FRA', 'country', 1500, 1500, 'easy', T0, 1, true);
+    expect(c.stability).toBeLessThan(1);
+    expect(c.dueAt - T0).toBeLessThan(1.5 * DAY_MS);
+    expect(isOpenMistake(c)).toBe(false);
+  });
+});
+
+describe('practice', () => {
+  it('goes on until stopped, covering everything before repeating', () => {
+    const cards = ids.slice(0, 30).map((id) => card(id));
+    const session = new StudySession(planSession('practice', settings, deck(cards), [], T0, seeded(1)), true, seeded(1));
+    const asked: string[] = [];
+    for (let i = 0; i < 200; i++) {
+      const p = session.next();
+      if (!p) throw new Error('practice ended by itself');
+      asked.push(p.id);
+      session.answer({ correct: i % 4 !== 0 });
+    }
+    expect(session.outcomes).toHaveLength(30);
+    for (let i = 1; i < asked.length; i++) expect(asked[i]).not.toBe(asked[i - 1]);
+  });
+
+  it('works before anything has been learned', () => {
+    expect(planSession('practice', settings, {}, [], T0).items).toHaveLength(20);
   });
 });
 

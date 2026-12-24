@@ -1,6 +1,6 @@
-// Study modes (daily, mistakes, check) are about memory and are never scored.
+// Study modes are about memory and are never scored.
 // country, capital and both are the scored quizzes.
-export type StudyMode = 'daily' | 'mistakes' | 'check';
+export type StudyMode = 'daily' | 'learn' | 'practice' | 'mistakes' | 'check';
 export type GameMode = 'country' | 'capital' | 'both' | StudyMode | 'versus' | 'facts';
 export type PromptType = 'country' | 'capital';
 export type Topic = 'world' | 'us-states';
@@ -43,6 +43,7 @@ export interface AttemptResult {
   pointsAwarded: number;
   confusedWithId?: string; // the country whose name/capital the wrong answer matched
   hintUsed?: boolean;
+  taught?: boolean; // first answer about a place shown in a lesson moments ago
   answerFormat?: AnswerFormat;
 }
 

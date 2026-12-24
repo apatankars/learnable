@@ -40,6 +40,8 @@ const STAGES: { id: Stage; label: string; note: string; color: string }[] = [
 
 const MODES: { id: GameMode; label: string }[] = [
   { id: 'daily', label: 'Today' },
+  { id: 'learn', label: 'Learn' },
+  { id: 'practice', label: 'Practice' },
   { id: 'mistakes', label: 'Fix mistakes' },
   { id: 'check', label: 'Memory check' },
   { id: 'country', label: 'Places quiz' },
