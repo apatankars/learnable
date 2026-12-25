@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import type { AnswerEvent, AttemptResult, GameSettings, SrsCard } from '../types';
+import type { AnswerEvent, AttemptResult, BotLevel, GameSettings, SrsCard } from '../types';
 import {
   DAY_MS, MAX_INTERVAL_DAYS, createCard, elapsedDays, gradeFromAttempt, isDue, isOpenMistake, memoryStrength,
   personalScale, recallChance, retrievability, reviewCard, srsKey,
 } from './srs';
 import { StudySession, planSession } from './studySession';
 import type { StudyPlan, StudyPrompt } from './studySession';
+import { SET_SIZE, newCourse, planCourse, weakCourse } from './course';
+import { advanceBot, createBots, startBot } from './bots';
 import { countStages, forecast, groupAnswers, stuckOverTime } from './insights';
 import { getDataset } from './dataset';
 import { matchStrict } from './fuzzy';
@@ -108,7 +110,7 @@ function play(plan: StudyPlan, isRight: (p: StudyPrompt) => boolean, seed = 1) {
     const right = isRight(p);
     log.push({ ...p, right });
     if (p.attempt === 0) session.finishLesson(); else session.answer({ correct: right });
-    if (log.length > 500) throw new Error('session never ends');
+    if (log.length > 1500) throw new Error('session never ends');
   }
   return { log, session };
 }
@@ -216,6 +218,78 @@ describe('learn', () => {
     expect(c.stability).toBeLessThan(1);
     expect(c.dueAt - T0).toBeLessThan(1.5 * DAY_MS);
     expect(isOpenMistake(c)).toBe(false);
+  });
+});
+
+describe('courses', () => {
+  const africa: GameSettings = { ...settings, mode: 'learn', regionFilter: ['Africa'], practicePrompts: 'both' };
+  const places = getDataset('world').entries.filter((c) => c.region === 'Africa' && c.independent).length;
+
+  it('covers a whole region, known or not, testing each set before the next', () => {
+    for (let seed = 1; seed <= 30; seed++) {
+      const rng = seeded(seed);
+      const course = newCourse(africa, rng);
+      expect(course.items).toHaveLength(places * 2);
+      const { log, session } = play(planCourse(course, africa, rng), () => rng() < 0.7, seed);
+      expect(log.filter((p) => p.attempt === 0)).toHaveLength(places * 2);
+      expect(new Set(session.outcomes.filter((o) => o.kind === 'recap').map((o) => `${o.id}:${o.promptType}`)).size)
+        .toBeGreaterThan(places * 2 * 0.9);
+      const lessons = log.filter((p) => p.attempt === 0).map((p) => p.set!);
+      expect(lessons).toEqual([...lessons].sort((a, b) => a - b));
+      for (let i = 1; i < log.length; i++) expect(log[i].id).not.toBe(log[i - 1].id);
+    }
+  });
+
+  it('tests everything when nothing goes wrong, and starts at the set you reached', () => {
+    const course = { ...newCourse(africa, seeded(1)), done: 3 };
+    const { log, session } = play(planCourse(course, africa, seeded(1)), () => true);
+    expect(log[0]).toMatchObject({ attempt: 0, set: 3 });
+    const tested = new Set(session.outcomes.filter((o) => o.kind === 'recap').map((o) => `${o.id}:${o.promptType}`));
+    for (const i of course.items.slice(3 * SET_SIZE)) expect(tested.has(`${i.id}:${i.promptType}`)).toBe(true);
+  });
+
+  it('can be only what is slipping, weakest first', () => {
+    const cards = [
+      card('NGA'), card('TCD', { lapses: 1, stability: 2, lastReviewAt: T0 - DAY_MS }),
+      card('GHA', { lapses: 3, stability: 0.4, lastReviewAt: T0 - DAY_MS }), card('FRA', { lapses: 1, stability: 1 }),
+    ];
+    expect(weakCourse(africa, deck(cards), T0).items.map((i) => i.id)).toEqual(['GHA', 'TCD']);
+  });
+
+  it('leaves an old memory as it was until it is recalled on a later day', () => {
+    const old = card('FRA', { stability: 30, lastReviewAt: T0 - 40 * DAY_MS, dueAt: T0 - DAY_MS });
+    let c = reviewCard(old, 'easy', T0, 1, true);
+    c = reviewCard(c, 'easy', T0 + MINUTE);
+    expect(c.stability).toBeCloseTo(30, 0);
+    expect(c.dueAt - T0).toBeLessThan(1.5 * DAY_MS);
+    expect(reviewCard(old, 'again', T0, 1, true).stability).toBeLessThan(3);
+  });
+});
+
+describe('bots', () => {
+  const queue = getDataset('world').entries.flatMap((c) => (['country', 'capital'] as const)
+    .map((promptType) => ({ countryId: c.id, promptType, displayText: '' })));
+  const run = (level: BotLevel, seed: number, until: number, deadline = until, questions = queue) => {
+    const rng = seeded(seed);
+    return advanceBot(startBot(createBots(level, 1, rng)[0], questions, 0, rng), questions, until, deadline, rng).bot;
+  };
+  const average = (level: BotLevel) => {
+    let sum = 0;
+    for (let seed = 1; seed <= 40; seed++) sum += run(level, seed, 300_000).player.score;
+    return sum / 40;
+  };
+
+  it('get clearly better with each level', () => {
+    const scores = (['easy', 'medium', 'hard', 'expert'] as const).map(average);
+    if (import.meta.env.VITE_REPORT) console.log('bot scores in 5 minutes', scores.map(Math.round));
+    for (let i = 1; i < scores.length; i++) expect(scores[i]).toBeGreaterThan(scores[i - 1] * 1.25);
+  });
+
+  it('stop when time is up or the questions run out', () => {
+    expect(run('hard', 1, 10_000, 60_000).player.phase).toBe('playing');
+    expect(run('hard', 1, 60_000).player.phase).toBe('gameover');
+    const all = run('easy', 1, Infinity, Infinity, queue.slice(0, 12));
+    expect(all.player).toMatchObject({ phase: 'gameover', currentPromptIndex: 12 });
   });
 });
 

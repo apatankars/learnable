@@ -77,7 +77,7 @@ export function CorrectionPanel({ country, promptType, given, mixedUpWith, borde
           Got it
         </button>
         <p className="mt-2 text-center text-[15px] muted">
-          {isNew ? 'New to you. You’ll be asked in a few questions.' : 'You’ll be asked again in a few questions.'}
+          {isNew ? 'New to you. You’ll be asked in a few questions.' : 'You’ll be asked about this in a few questions.'}
         </p>
       </div>
     </div>

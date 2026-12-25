@@ -10,6 +10,20 @@ import type {
 } from '../types';
 import type { VersusActiveEffect, VersusEffectLogEntry, VersusPowerup } from '../types';
 
+// What the versus screen needs from whoever is on the other side: people over the
+// network (below) or bots (useBotMatch).
+export interface VersusConnection {
+  lobbyState: VersusLobbyState | null;
+  isHost: boolean;
+  startGame: (queue: GamePrompt[], settings: GameSettings) => void;
+  broadcastState: (state: VersusPlayerState) => void;
+  syncPowerupState: (userId: string, patch: Partial<VersusPlayerState>) => void;
+  usePowerup: (powerup: VersusPowerup, username: string, targetUserId?: string) => void;
+  applyEffect: (userId: string, effect: VersusActiveEffect, message: string) => void;
+  expireEffect: (userId: string, effectType: VersusActiveEffect['type']) => void;
+  markReady?: () => void; // a question is on screen
+}
+
 function generateRoomCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let result = '';

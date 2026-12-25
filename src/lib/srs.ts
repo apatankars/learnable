@@ -105,8 +105,8 @@ export function createCard(
 }
 
 // `scale` stretches or shrinks intervals to fit how fast this person forgets
-// (see personalScale).
-export function reviewCard(card: SrsCard, grade: SrsGrade, now = Date.now(), scale = 1): SrsCard {
+// (see personalScale). `taught`: the place was shown in a lesson moments ago.
+export function reviewCard(card: SrsCard, grade: SrsGrade, now = Date.now(), scale = 1, taught = false): SrsCard {
   const gap = elapsedDays(card, now);
   const spaced = gap >= SPACED_GAP_DAYS;
 
@@ -124,6 +124,12 @@ export function reviewCard(card: SrsCard, grade: SrsGrade, now = Date.now(), sca
     };
   }
 
+  // Echoing a lesson says nothing about the memory from before it, so that is
+  // neither raised nor lowered. It has to prove itself tomorrow instead.
+  if (taught) {
+    return { ...card, dueAt: nextDue(MIN_STABILITY_DAYS, scale, now), reps: card.reps + 1, lastReviewAt: now };
+  }
+
   const risk = 1 - recallChance(gap, card.stability);
   const growth = 4.4 * (11 - card.difficulty) * Math.pow(card.stability, -0.14)
     * (Math.exp(0.94 * risk) - 1) * GRADE_GROWTH[grade];
@@ -133,7 +139,8 @@ export function reviewCard(card: SrsCard, grade: SrsGrade, now = Date.now(), sca
     ...card,
     stability,
     difficulty: clamp(card.difficulty + drift, 1, 10),
-    dueAt: nextDue(stability, scale, now),
+    // Repeating it in the same sitting can't put off a review already set.
+    dueAt: !spaced && card.dueAt > now ? card.dueAt : nextDue(stability, scale, now),
     reps: card.reps + 1,
     lastReviewAt: now,
   };
@@ -216,6 +223,11 @@ export function memoryState(card: SrsCard, now = Date.now()): MemoryState {
 // Missed, and not yet recalled across a gap long enough to call it fixed.
 export const isOpenMistake = (card: SrsCard): boolean =>
   card.lapses > 0 && card.stability < HOLDING_DAYS;
+
+// Worth going over again: open mistakes, and places that were known but are
+// slipping away.
+export const isStruggling = (card: SrsCard, now = Date.now()): boolean =>
+  isOpenMistake(card) || memoryState(card, now) === 'fading';
 
 export function endOfToday(now = Date.now()): number {
   return startOfTomorrow(now) - 1;

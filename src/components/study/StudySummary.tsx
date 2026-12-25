@@ -1,4 +1,4 @@
-import type { GameSettings, SrsCard, StudyMode } from '../../types';
+import type { GameSettings, LearnScope, SrsCard, StudyMode } from '../../types';
 import { dueCounts, recallByGap } from '../../lib/srs';
 import { studyCounts } from '../../lib/studySession';
 import type { StudyOutcome } from '../../lib/studySession';
@@ -12,7 +12,9 @@ interface StudySummaryProps {
   outcomes: StudyOutcome[];
   missed: MissedAnswer[];
   recalls: { elapsedDays: number; correct: boolean }[];
-  onStart: (mode: StudyMode) => void;
+  scope: LearnScope; // Learn only
+  reachedEnd: boolean; // rather than stopped early
+  onStart: (mode: StudyMode, scope?: LearnScope) => void;
   onViewProgress: () => void;
   onBackToMenu: () => void;
 }
@@ -25,35 +27,52 @@ const EMPTY: Record<StudyMode, [string, string]> = {
   check: ['Nothing to check yet', 'You’ve answered everything here today, so a check would only test your short-term memory. Try again tomorrow.'],
 };
 
+const EMPTY_WEAK: [string, string] = ['Nothing you’re struggling with', 'Places you keep missing, or start to forget, will turn up here.'];
+
+interface Next { mode: StudyMode; scope?: LearnScope; label: string }
+
 export function StudySummary({
-  mode, settings, srs, outcomes, missed, recalls, onStart, onViewProgress, onBackToMenu,
+  mode, settings, srs, outcomes, missed, recalls, scope, reachedEnd, onStart, onViewProgress, onBackToMenu,
 }: StudySummaryProps) {
-  const right = outcomes.filter((o) => o.firstTry).length;
+  // In a course the tests after each set are the score; the questions straight
+  // after a lesson are only practice.
+  const tests = outcomes.filter((o) => o.kind === 'recap');
+  const scored = tests.length > 0 ? tests : outcomes;
+  const right = scored.filter((o) => o.firstTry).length;
+  const isCourse = mode === 'learn' && scope !== 'new';
   const counts = studyCounts(settings, srs);
   const upcoming = dueCounts(Object.values(srs));
   const gaps = recallByGap(recalls).filter((g) => g.total > 0);
   const empty = outcomes.length === 0;
+  const [emptyTitle, emptyText] = isCourse && scope === 'weak' ? EMPTY_WEAK
+    : isCourse && !reachedEnd ? ['Nothing answered yet', 'Read a few places and you’ll be asked about them.'] : EMPTY[mode];
   const canContinue = counts.due > 0 || (counts.unseen > 0 && settings.studyNew !== 'none');
 
   // A check leaves its misses open, so fix them next. The other modes repair as
   // they go; drilling again straight after would only be cramming.
-  const next: StudyMode | null = mode === 'check' && missed.length > 0 ? 'mistakes'
-    : mode === 'practice' ? 'practice'
-    : mode === 'learn' && counts.unseen > 0 ? 'learn' : canContinue ? 'daily' : null;
+  const today: Next | null = canContinue ? { mode: 'daily', label: mode === 'daily' ? 'Keep going' : 'Study for today' } : null;
+  const next: Next | null = mode === 'check' && missed.length > 0 ? { mode: 'mistakes', label: 'Fix these now' }
+    : mode === 'practice' ? { mode: 'practice', label: 'Practice again' }
+    : mode !== 'learn' ? today
+    : isCourse && !reachedEnd ? { mode: 'learn', scope, label: 'Carry on' }
+    : scope === 'all' && counts.struggling > 0 ? { mode: 'learn', scope: 'weak', label: 'Go over what I’m struggling with' }
+    : scope === 'new' && counts.unseen > 0 ? { mode: 'learn', scope: 'new', label: 'Learn more' }
+    : scope === 'new' && empty ? { mode: 'learn', scope: 'all', label: 'Go over them from scratch' }
+    : today;
 
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-label={empty ? EMPTY[mode][0] : 'Session finished'}>
+    <div className="overlay" role="dialog" aria-modal="true" aria-label={empty ? emptyTitle : 'Session finished'}>
       <div className="panel">
         {empty ? (
           <>
-            <h2 className="text-3xl">{EMPTY[mode][0]}</h2>
-            <p className="mt-2" style={{ color: 'var(--text-2)' }}>{EMPTY[mode][1]}</p>
+            <h2 className="text-3xl">{emptyTitle}</h2>
+            <p className="mt-2" style={{ color: 'var(--text-2)' }}>{emptyText}</p>
           </>
         ) : (
           <>
-            <h2 className="text-xl">{mode === 'check' ? 'What you really remember' : 'Session finished'}</h2>
+            <h2 className="text-xl">{mode === 'check' ? 'What you really remember' : isCourse && reachedEnd ? 'You’ve been through all of it' : 'Session finished'}</h2>
             <p className="mt-1 text-6xl font-extrabold lining-nums tabular-nums" style={{ lineHeight: 1 }}>
-              {right} <span className="text-xl font-medium muted">of {outcomes.length} right first time</span>
+              {right} <span className="text-xl font-medium muted">of {scored.length} {tests.length > 0 ? 'right in the set tests' : 'right first time'}</span>
             </p>
 
             {gaps.length > 0 && (
@@ -90,8 +109,8 @@ export function StudySummary({
 
         <div className="mt-6 grid gap-2">
           {next && (
-            <button type="button" className="btn btn-primary btn-lg" onClick={() => onStart(next)} autoFocus>
-              {next === 'mistakes' ? 'Fix these now' : next === 'learn' ? 'Learn more' : next === 'practice' ? 'Practice again' : mode === 'daily' ? 'Keep going' : 'Study for today'}
+            <button type="button" className="btn btn-primary btn-lg" onClick={() => onStart(next.mode, next.scope)} autoFocus>
+              {next.label}
             </button>
           )}
           <button type="button" className={`btn ${next ? '' : 'btn-primary btn-lg'}`} onClick={onBackToMenu} autoFocus={!next}>

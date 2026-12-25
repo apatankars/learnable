@@ -7,11 +7,12 @@ import { Icon } from '../ui/Icon';
 import { CorrectionPanel } from './CorrectionPanel';
 import { StudySummary } from './StudySummary';
 import type { MissedAnswer } from './StudySummary';
-import type { AttemptResult, CountryColorState, GameSettings, StudyMode } from '../../types';
+import type { AttemptResult, CountryColorState, GameSettings, LearnScope, StudyMode } from '../../types';
 import type { useProgress } from '../../hooks/useProgress';
 import { getBorders, getDataset, normalizeTopic } from '../../lib/dataset';
 import { matchStrict } from '../../lib/fuzzy';
 import { SPACED_GAP_DAYS, elapsedDays, srsKey, whenDue } from '../../lib/srs';
+import { clearCourse, loadCourse, newCourse, planCourse, saveCourse, weakCourse } from '../../lib/course';
 import { StudySession, planSession } from '../../lib/studySession';
 import type { StudyPrompt } from '../../lib/studySession';
 
@@ -20,7 +21,7 @@ interface StudyViewProps {
   progress: ReturnType<typeof useProgress>;
   onBackToMenu: () => void;
   onViewProgress: () => void;
-  onStart: (mode: StudyMode) => void;
+  onStart: (mode: StudyMode, scope?: LearnScope) => void;
 }
 
 const TITLES: Record<StudyMode, string> = { daily: 'Today', learn: 'Learn', practice: 'Practice', mistakes: 'Fix mistakes', check: 'Memory check' };
@@ -36,8 +37,11 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
   const { byId } = getDataset(topic);
   const { recordAttempt, finishSession, recordSessionMisses } = progress;
 
+  const scope: LearnScope = mode === 'learn' ? settings.learnScope ?? 'new' : 'new';
+  const [course] = useState(() => (scope === 'all' ? loadCourse(settings) ?? newCourse(settings)
+    : scope === 'weak' ? weakCourse(settings, progress.srs) : null));
   const [session] = useState(() => new StudySession(
-    planSession(mode, settings, progress.srs, progress.confusions),
+    course ? planCourse(course, settings) : planSession(mode, settings, progress.srs, progress.confusions),
     settings.studyFormats !== 'typed',
   ));
   const [prompt, setPrompt] = useState<StudyPrompt | null>(null);
@@ -46,6 +50,8 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
   const [feedback, setFeedback] = useState<{ name: string; note: string } | null>(null);
   const [hint, setHint] = useState('');
   const [focusToken, setFocusToken] = useState(0);
+  const [reachedEnd, setReachedEnd] = useState(false);
+  const [set, setSet] = useState(course?.done ?? 0);
   const [shown, setShown] = useState(false);
   const shownAt = useRef(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -71,13 +77,18 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
     if (inputRef.current) inputRef.current.value = '';
     setPrompt(next);
     if (next) {
+      if (next.set !== undefined) setSet(next.set);
+      // The set before this one is behind you, so a later visit starts here.
+      if (course && scope === 'all' && next.kind === 'lesson' && next.set! > course.done) saveCourse(settings, { ...course, done: next.set! });
       setPhase(next.attempt === 0 ? 'lesson' : 'asking');
       setShown(false);
       setFocusToken((t) => t + 1);
       return;
     }
+    if (scope === 'all') clearCourse(settings);
+    setReachedEnd(true);
     finish();
-  }, [session, finish]);
+  }, [session, finish, course, scope, settings]);
 
   const started = useRef(false);
   useEffect(() => {
@@ -121,15 +132,17 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
     const clean = !hint;
 
     if (prompt.attempt === 1) {
-      if (before && elapsedDays(before) >= SPACED_GAP_DAYS) {
+      if (before && !prompt.taught && elapsedDays(before) >= SPACED_GAP_DAYS) {
         recalls.current.push({ elapsedDays: elapsedDays(before), correct: correct && clean });
       }
       const run = bestRun.current;
       run.now = correct ? run.now + 1 : 0;
       run.best = Math.max(run.best, run.now);
-      if (!correct) {
+      const name = prompt.promptType === 'country' ? country.name : `${country.capital} (${country.name})`;
+      // A course asks about a place more than once.
+      if (!correct && !missed.current.some((m) => m.name === name)) {
         missed.current.push({
-          name: prompt.promptType === 'country' ? country.name : `${country.capital} (${country.name})`,
+          name,
           given: given || undefined,
         });
       }
@@ -219,6 +232,10 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
     onTargetReady,
   };
   const { done, total, repairing } = session.progress;
+  const { sets } = session.plan;
+  const barProgress = mode === 'practice' ? { done: 0, total: 0, label: `${session.outcomes.length} practiced` }
+    : total === 0 ? undefined
+    : sets ? { done, total, label: `Set ${set + 1} of ${sets}` } : { done, total };
   const busy = phase !== 'asking' || !shown;
 
   return (
@@ -229,7 +246,7 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
           ? <UsStatesMap {...mapProps} padding={padding} />
           : <OrbisGlobe {...mapProps} padding={padding} freezeFocus={locating} />)}
         bar={(
-          <Bar title={TITLES[mode]} onBack={onBackToMenu} progress={mode === 'practice' ? { done: 0, total: 0, label: `${session.outcomes.length} practiced` } : total > 0 ? { done, total } : undefined}>
+          <Bar title={TITLES[mode]} onBack={onBackToMenu} progress={barProgress}>
             {repairing > 0 && <span className="bar-stat"><strong>{repairing}</strong> to repair</span>}
             <button type="button" className="btn btn-plain" onClick={finish} disabled={phase === 'finished'}>Finish</button>
           </Bar>
@@ -244,7 +261,7 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
             mixedUpWith={miss?.mixedUpWith ? byId.get(miss.mixedUpWith) : undefined}
             borders={borders}
             answeredName={answersName}
-            isNew={lesson || (prompt.kind === 'new' && prompt.attempt === 1 && !prompt.taught)}
+            isNew={prompt.kind === 'new' && prompt.attempt <= 1 && !prompt.taught}
             onContinue={() => { if (lesson) session.finishLesson(); advance(); }}
           />
         ) : prompt && country ? (
@@ -253,6 +270,7 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
               <h2>{question}</h2>
               {prompt.kind === 'new' && prompt.attempt === 1 && !prompt.taught && !isCheck && <span className="chip">New</span>}
               {prompt.kind === 'check' && !isCheck && <span className="chip">Spot check</span>}
+              {prompt.kind === 'recap' && prompt.attempt === 1 && <span className="chip">Set test</span>}
             </div>
 
             {prompt.format !== 'locate' && (
@@ -303,6 +321,8 @@ export function StudyView({ settings, progress, onBackToMenu, onViewProgress, on
           settings={settings}
           srs={progress.srs}
           outcomes={session.outcomes}
+          scope={scope}
+          reachedEnd={reachedEnd}
           missed={missed.current}
           recalls={recalls.current}
           onStart={onStart}

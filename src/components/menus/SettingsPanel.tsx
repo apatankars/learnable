@@ -19,11 +19,34 @@ function Group({ title, note, children }: { title: string; note?: string; childr
   );
 }
 
+export function RegionPicker({ settings, onChange }: SettingsPanelProps) {
+  const { regionFilter } = settings;
+  const pick = (regions: string[]) => onChange({ ...settings, regionFilter: regions });
+  return (
+    <div className="flex flex-wrap gap-2" role="group" aria-label="Regions">
+      <button type="button" className="chip" aria-pressed={regionFilter.length === 0} onClick={() => pick([])}>All</button>
+      {getRegions(settings.topic).map((r) => (
+        <button
+          key={r}
+          type="button"
+          className="chip"
+          aria-pressed={regionFilter.includes(r)}
+          onClick={() => pick(regionFilter.includes(r) ? regionFilter.filter((x) => x !== r) : [...regionFilter, r])}
+        >
+          {r}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
   const update = (patch: Partial<GameSettings>) => onChange({ ...settings, ...patch });
   const topic: Topic = settings.topic ?? 'world';
   const isUs = topic === 'us-states';
-  const { mode, regionFilter } = settings;
+  const { mode } = settings;
+  const isMatch = mode === 'versus' || mode === 'bots';
+  const isCourse = mode === 'learn' && (settings.learnScope ?? 'new') !== 'new';
 
   const time = settings.noTimeLimit ? 'none' : settings.timeLimitSeconds === 60 ? 'blitz' : 'standard';
   const formats: { id: QuizFormat; label: string }[] = [
@@ -33,11 +56,11 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
     { id: 'mixed', label: 'Mixed' },
   ];
   const isStudy = isStudyMode(mode);
-  const picksPrompts = isStudy || mode === 'versus';
+  const picksPrompts = isStudy || isMatch;
 
   return (
     <div className="flex flex-col gap-5">
-      {isStudy && mode !== 'practice' && (
+      {isStudy && mode !== 'practice' && !isCourse && (
         <Group title="Places per session">
           <Segmented
             label="Places per session"
@@ -82,7 +105,7 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
       )}
 
       {/* Versus has no way to click the map. */}
-      {mode !== 'versus' && !isStudy && (
+      {!isMatch && !isStudy && (
         <Group title="Answer by" note={settings.answerFormats && settings.answerFormats !== 'typed' ? 'Capitals are always typed.' : undefined}>
           <Segmented label="Answer by" options={formats} value={settings.answerFormats ?? 'typed'} onChange={(id) => update({ answerFormats: id })} />
         </Group>
@@ -93,28 +116,14 @@ export function SettingsPanel({ settings, onChange }: SettingsPanelProps) {
           <Segmented
             label="Ask about"
             options={[{ id: 'both', label: 'Both' }, { id: 'country', label: isUs ? 'States' : 'Countries' }, { id: 'capital', label: 'Capitals' }]}
-            value={(mode === 'versus' ? settings.versusPrompts : settings.practicePrompts) ?? 'both'}
-            onChange={(id) => update(mode === 'versus' ? { versusPrompts: id } : { practicePrompts: id })}
+            value={(isMatch ? settings.versusPrompts : settings.practicePrompts) ?? 'both'}
+            onChange={(id) => update(isMatch ? { versusPrompts: id } : { practicePrompts: id })}
           />
         </Group>
       )}
 
-      <Group title="Regions">
-        <div className="flex flex-wrap gap-2">
-          <button type="button" className="chip" aria-pressed={regionFilter.length === 0} onClick={() => update({ regionFilter: [] })}>All</button>
-          {getRegions(topic).map((r) => (
-            <button
-              key={r}
-              type="button"
-              className="chip"
-              aria-pressed={regionFilter.includes(r)}
-              onClick={() => update({ regionFilter: regionFilter.includes(r) ? regionFilter.filter((x) => x !== r) : [...regionFilter, r] })}
-            >
-              {r}
-            </button>
-          ))}
-        </div>
-      </Group>
+      {/* Learn has these on the menu itself. */}
+      {mode !== 'learn' && <Group title="Regions"><RegionPicker settings={settings} onChange={onChange} /></Group>}
     </div>
   );
 }

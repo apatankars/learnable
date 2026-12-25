@@ -7,6 +7,7 @@ import { useLeaderboard } from './hooks/useLeaderboard';
 import { loadSettings, saveSettings } from './lib/progressStorage';
 import {
   loadAccountModule,
+  loadBotGameViewModule,
   loadGameViewModule,
   loadLeaderboardViewModule,
   loadStudyViewModule,
@@ -15,9 +16,9 @@ import {
   warmAppViews,
 } from './lib/preload';
 import { STUDY_MODES, isStudyMode } from './lib/studySession';
-import type { GameMode, GameSettings, StudyMode } from './types';
+import type { GameMode, GameSettings, LearnScope, StudyMode } from './types';
 
-type View = 'home' | 'game' | 'study' | 'account' | 'leaderboard' | 'versus-lobby' | 'facts';
+type View = 'home' | 'game' | 'study' | 'account' | 'leaderboard' | 'versus-lobby' | 'bots' | 'facts';
 import { useVersusMultiplayer } from './hooks/useVersusMultiplayer';
 import { buildQueue } from './hooks/useGameEngine';
 
@@ -26,11 +27,12 @@ const StudyView = lazy(() => loadStudyViewModule().then((module) => ({ default: 
 const AccountLanding = lazy(() => loadAccountModule().then((module) => ({ default: module.AccountLanding })));
 const LeaderboardView = lazy(() => loadLeaderboardViewModule().then((module) => ({ default: module.LeaderboardView })));
 const VersusGameView = lazy(() => loadVersusGameViewModule().then((module) => ({ default: module.VersusGameView })));
+const BotGameView = lazy(() => loadBotGameViewModule().then((module) => ({ default: module.BotGameView })));
 const VersusLobby = lazy(() => loadVersusLobbyModule().then((module) => ({ default: module.VersusLobby })));
 const FactsView = lazy(() => import('./components/facts/FactsView').then((module) => ({ default: module.FactsView })));
 const JoinVersusModal = lazy(() => loadVersusLobbyModule().then((module) => ({ default: module.JoinVersusModal })));
 
-const MODES: GameMode[] = ['country', 'capital', 'both', ...STUDY_MODES, 'versus', 'facts'];
+const MODES: GameMode[] = ['country', 'capital', 'both', ...STUDY_MODES, 'versus', 'bots', 'facts'];
 
 const DEFAULT_SETTINGS: GameSettings = {
   mode: 'daily',
@@ -142,7 +144,8 @@ export default function App() {
       return;
     }
     const isStudy = isStudyMode(settings.mode);
-    void (isStudy ? loadStudyViewModule() : loadGameViewModule());
+    const isBots = settings.mode === 'bots';
+    void (isStudy ? loadStudyViewModule() : isBots ? loadBotGameViewModule() : loadGameViewModule());
     saveSettings(settings);
     setFadedIn(false);
     setTimeout(() => {
@@ -150,14 +153,14 @@ export default function App() {
       startTransition(() => {
         setActiveSettings(settings);
         setGameKey(k => k + 1);
-        setView(isStudy ? 'study' : 'game');
+        setView(isStudy ? 'study' : isBots ? 'bots' : 'game');
       });
       setFadedIn(true);
     }, 160);
   }, [navigateTo, user, versusEmoji, versusHook]);
 
-  const handleStudy = useCallback((mode: StudyMode) => {
-    handleStart({ ...activeSettings, mode });
+  const handleStudy = useCallback((mode: StudyMode, learnScope: LearnScope = activeSettings.learnScope ?? 'new') => {
+    handleStart({ ...activeSettings, mode, learnScope });
   }, [activeSettings, handleStart]);
 
   if (authLoading) {
@@ -222,6 +225,20 @@ export default function App() {
             onBackToMenu={() => navigateTo('home')}
             onViewProgress={() => navigateTo('account')}
             onStart={handleStudy}
+          />
+        </Suspense>
+      )}
+
+      {view === 'bots' && (
+        <Suspense fallback={<FullscreenFallback label="Loading match…" />}>
+          <BotGameView
+            key={gameKey}
+            settings={activeSettings}
+            user={user}
+            emoji={versusEmoji}
+            progress={progress}
+            onBackToMenu={() => navigateTo('home')}
+            onPlayAgain={() => handleStart(activeSettings)}
           />
         </Suspense>
       )}
