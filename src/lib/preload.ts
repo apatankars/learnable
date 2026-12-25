@@ -1,6 +1,7 @@
 export const loadGameViewModule = () => import('../components/game/GameView');
 export const loadStudyViewModule = () => import('../components/study/StudyView');
 export const loadVersusGameViewModule = () => import('../components/game/VersusGameView');
+export const loadBotGameViewModule = () => import('../components/game/BotGameView');
 export const loadAccountModule = () => import('../components/account/AccountLanding');
 export const loadLeaderboardViewModule = () => import('../components/leaderboard/LeaderboardView');
 export const loadVersusLobbyModule = () => import('../components/menus/VersusLobby');
@@ -14,6 +15,7 @@ export function warmAppViews(): Promise<void> {
       loadGameViewModule(),
       loadStudyViewModule(),
       loadVersusGameViewModule(),
+      loadBotGameViewModule(),
       loadAccountModule(),
       loadLeaderboardViewModule(),
       loadVersusLobbyModule(),

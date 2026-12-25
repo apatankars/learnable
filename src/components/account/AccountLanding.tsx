@@ -48,6 +48,7 @@ const MODES: { id: GameMode; label: string }[] = [
   { id: 'capital', label: 'Capitals quiz' },
   { id: 'both', label: 'Both quiz' },
   { id: 'versus', label: 'Versus' },
+  { id: 'bots', label: 'Bots' },
 ];
 
 const QUESTIONS: { id: string; label: string }[] = [
@@ -131,6 +132,7 @@ export function AccountLanding({
 
   function bestFor(mode: string): string {
     if (mode === 'versus') return globalStats.versusWins + globalStats.versusLosses === 0 ? '' : `${globalStats.versusWins} won, ${globalStats.versusLosses} lost`;
+    if (mode === 'bots') return globalStats.modeStats.bots ? `${globalStats.modeStats.bots.sessions} played` : '';
     const best = Math.max(0, globalStats.modeStats[mode]?.bestScore ?? 0,
       ...Object.entries(personalBests).filter(([key]) => key.startsWith(`${mode}_`)).map(([, score]) => score));
     return best > 0 ? `${best.toLocaleString()} pts` : '';

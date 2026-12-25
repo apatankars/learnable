@@ -13,7 +13,7 @@ import type { AttemptResult,
 } from '../../types';
 import { useGameEngine, buildQueue } from '../../hooks/useGameEngine';
 import { useTimer } from '../../hooks/useTimer';
-import type { useVersusMultiplayer } from '../../hooks/useVersusMultiplayer';
+import type { VersusConnection } from '../../hooks/useVersusMultiplayer';
 import type { useProgress } from '../../hooks/useProgress';
 import type { User } from '@supabase/supabase-js';
 import countriesData from '../../data/countries.json';
@@ -32,12 +32,16 @@ import {
 const countries = countriesData as CountryEntry[];
 const countryMap = new Map(countries.map(c => [c.id, c]));
 
+type Player = Pick<User, 'id' | 'email'>;
+
 interface VersusGameViewProps {
   settings: GameSettings;
-  user: User;
+  user: Player;
   onBackToMenu: () => void;
-  versusHook: ReturnType<typeof useVersusMultiplayer>;
+  onPlayAgain?: () => void;
+  versusHook: VersusConnection;
   progress: ReturnType<typeof useProgress>;
+  recordAs?: 'versus' | 'bots';
 }
 
 type InputState = 'idle' | 'correct' | 'fuzzy' | 'wrong';
@@ -72,7 +76,7 @@ function effectEquals(a: VersusActiveEffect | null, b: VersusActiveEffect | null
 }
 
 function createPlayerState(
-  user: User,
+  user: Player,
   emoji: string,
   score: number,
   timeRemaining: number,
@@ -100,7 +104,7 @@ function createPlayerState(
   };
 }
 
-export function VersusGameView({ settings, user, onBackToMenu, versusHook, progress }: VersusGameViewProps) {
+export function VersusGameView({ settings, user, onBackToMenu, onPlayAgain, versusHook, progress, recordAs = 'versus' }: VersusGameViewProps) {
   const [currentPrompt, setCurrentPrompt] = useState<GamePrompt | null>(null);
   const [pendingPrompt, setPendingPrompt] = useState<GamePrompt | null>(null);
   const [inputState, setInputState] = useState<InputState>('idle');
@@ -131,13 +135,15 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     const players = versusHook.lobbyState?.players ?? [];
     return players.filter(player => player.userId !== user.id);
   }, [user.id, versusHook.lobbyState?.players]);
-  const opponent = otherPlayers[0] ?? null;
+  // Power-ups go to whoever is in front.
+  const opponent = otherPlayers.reduce<VersusPlayerState | null>((top, p) => (!top || p.score > top.score ? p : top), null);
+  const { markReady } = versusHook;
 
   const handleFinish = useCallback(() => {
     // Finish handled internally.
   }, []);
 
-  const recordAnswer = useCallback((result: AttemptResult) => recordAttempt(result, 'versus'), [recordAttempt]);
+  const recordAnswer = useCallback((result: AttemptResult) => recordAttempt(result, recordAs), [recordAttempt, recordAs]);
   const engine = useGameEngine(recordAnswer, handleFinish);
   const { session, getFirstPrompt, submitAnswer, submitSkip, endGame } = engine;
 
@@ -161,14 +167,11 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
   }, [syncSelfPowerupState]);
 
   const expireCurrentEffect = useCallback((expectedType?: VersusPowerup) => {
-    setActiveEffect(prev => {
-      if (!prev) return prev;
-      if (expectedType && prev.type !== expectedType) return prev;
-      versusHook.expireEffect(user.id, prev.type);
-      return null;
-    });
+    if (!activeEffect || (expectedType && activeEffect.type !== expectedType)) return;
+    setActiveEffect(null);
+    versusHook.expireEffect(user.id, activeEffect.type);
     syncSelfPowerupState({ activeEffect: null });
-  }, [syncSelfPowerupState, user.id, versusHook]);
+  }, [activeEffect, syncSelfPowerupState, user.id, versusHook]);
 
   const queuePromptForRender = useCallback((nextPrompt: GamePrompt | null) => {
     pendingPromptRef.current = nextPrompt;
@@ -201,12 +204,13 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     pendingPromptRef.current = null;
     setCurrentPrompt(nextPrompt);
     setIsPromptRendering(false);
+    markReady?.();
 
     if (!settings.noTimeLimit && !timerStartedRef.current && nextPrompt && session.phase === 'playing') {
       timerStartedRef.current = true;
       startTimer();
     }
-  }, [session.phase, settings.noTimeLimit, startTimer]);
+  }, [markReady, session.phase, settings.noTimeLimit, startTimer]);
 
   useEffect(() => {
     return () => {
@@ -356,13 +360,11 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
     setRewardState(nextRewardState);
     syncSelfPowerupState({ currentCorrectStreakRewardState: nextRewardState });
 
-    setHeldPowerups(prev => {
-      if (prev.length >= MAX_HELD_POWERUPS) return prev;
-      const next = [...prev, drawRandomPowerup(settings)];
-      syncSelfPowerupState({ heldPowerups: next });
-      return next;
-    });
-  }, [settings, syncSelfPowerupState]);
+    if (heldPowerups.length >= MAX_HELD_POWERUPS) return;
+    const next = [...heldPowerups, drawRandomPowerup(settings)];
+    setHeldPowerups(next);
+    syncSelfPowerupState({ heldPowerups: next });
+  }, [heldPowerups, settings, syncSelfPowerupState]);
 
   const consumeActiveEffectIfNeeded = useCallback((effectType: VersusPowerup | null) => {
     if (!effectType) return;
@@ -662,9 +664,9 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
   useEffect(() => {
     if (isMatchFinished && otherPlayers.length > 0 && !recordedResultRef.current) {
       recordedResultRef.current = true;
-      if (recordVersusResult) recordVersusResult(didUserWin);
+      if (recordVersusResult) recordVersusResult(didUserWin, recordAs);
     }
-  }, [didUserWin, isMatchFinished, otherPlayers.length, recordVersusResult]);
+  }, [didUserWin, isMatchFinished, otherPlayers.length, recordAs, recordVersusResult]);
 
   const question = !currentPrompt || !currentCountry ? ''
     : isCapitalPrompt ? `What is the capital of ${currentCountry.name}?` : 'Which country is this?';
@@ -701,7 +703,7 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
           />
         )}
         bar={(
-          <Bar title="Versus" onBack={onBackToMenu} backLabel="Leave">
+          <Bar title={recordAs === 'bots' ? 'Against bots' : 'Versus'} onBack={onBackToMenu} backLabel="Leave">
             {session.streak > 1 && <span className="bar-stat"><strong>{session.streak}</strong> in a row</span>}
             <span className="bar-stat"><strong>{session.score.toLocaleString()}</strong> pts</span>
             {!settings.noTimeLimit && (
@@ -796,7 +798,10 @@ export function VersusGameView({ settings, user, onBackToMenu, versusHook, progr
               {hostDisconnected ? 'The host left' : didUserWin ? 'You won' : didUserDraw ? 'It’s a draw' : 'You lost this one'}
             </h2>
             {standings}
-            <button type="button" className="btn btn-primary btn-lg" onClick={onBackToMenu} autoFocus>Back to menu</button>
+            <div className="grid gap-2">
+              {onPlayAgain && <button type="button" className="btn btn-primary btn-lg" onClick={onPlayAgain} autoFocus>Play again</button>}
+              <button type="button" className={`btn ${onPlayAgain ? '' : 'btn-primary btn-lg'}`} onClick={onBackToMenu} autoFocus={!onPlayAgain}>Back to menu</button>
+            </div>
           </div>
         </div>
       )}

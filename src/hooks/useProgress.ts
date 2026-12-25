@@ -434,7 +434,7 @@ export function useProgress(user: User | null = null) {
     if (format !== 'flag') {
       const grade = gradeFromAttempt(result);
       card = existing
-        ? reviewCard(existing, grade, now, scaleRef.current)
+        ? reviewCard(existing, grade, now, scaleRef.current, result.taught)
         : createCard(result.countryId, result.promptType, itemRating, ability, grade, now, scaleRef.current, result.taught);
       const saved = card;
       srsRef.current = { ...srsRef.current, [key]: saved };
@@ -450,7 +450,8 @@ export function useProgress(user: User | null = null) {
       correct: result.correct,
       hintUsed: Boolean(result.hintUsed),
       timeMs: Math.round(result.timeTaken),
-      elapsedDays: existing ? elapsedDays(existing, now) : null,
+      // A lesson moments ago counts as having just seen it.
+      elapsedDays: !existing ? null : result.taught ? 0 : elapsedDays(existing, now),
       stabilityBefore: existing?.stability ?? null,
       stabilityAfter: card?.stability ?? null,
       confusedWithId: result.confusedWithId,
@@ -540,16 +541,18 @@ export function useProgress(user: User | null = null) {
     });
   }, []);
 
-  const recordVersusResult = useCallback((win: boolean) => {
+  // Matches against bots are counted, but stay out of the record against people.
+  const recordVersusResult = useCallback((win: boolean, mode: 'versus' | 'bots' = 'versus') => {
     setGlobalStats(prev => {
-      const prevMode: ModeStat = prev.modeStats.versus ?? { sessions: 0, bestScore: 0, totalScore: 0 };
+      const people = mode === 'versus';
+      const prevMode: ModeStat = prev.modeStats[mode] ?? { sessions: 0, bestScore: 0, totalScore: 0 };
       const next: GlobalStats = {
         ...prev,
-        versusWins: prev.versusWins + (win ? 1 : 0),
-        versusLosses: prev.versusLosses + (win ? 0 : 1),
+        versusWins: prev.versusWins + (people && win ? 1 : 0),
+        versusLosses: prev.versusLosses + (people && !win ? 1 : 0),
         modeStats: {
           ...prev.modeStats,
-          versus: { ...prevMode, sessions: prevMode.sessions + 1 },
+          [mode]: { ...prevMode, sessions: prevMode.sessions + 1 },
         },
       };
       const uid = saveId();

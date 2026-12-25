@@ -536,6 +536,9 @@
 .mode-row em { flex-shrink: 0; font-size: 15px; font-style: normal; font-weight: 500; color: var(--text-3); }
 .mode-row[aria-pressed='true'] em { color: #fff; }
 
+/* Choices that belong to the selected mode, right under it. */
+.mode-options { display: flex; flex-direction: column; gap: 12px; padding: 12px 0 16px; }
+
 .home-options { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
 .home-options p { flex: 1; font-size: 16px; color: var(--text-2); }
 .stage-home .stage-panel { display: flex; flex-direction: column; }

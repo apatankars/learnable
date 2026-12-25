@@ -1,7 +1,11 @@
 // Study modes are about memory and are never scored.
 // country, capital and both are the scored quizzes.
 export type StudyMode = 'daily' | 'learn' | 'practice' | 'mistakes' | 'check';
-export type GameMode = 'country' | 'capital' | 'both' | StudyMode | 'versus' | 'facts';
+export type GameMode = 'country' | 'capital' | 'both' | StudyMode | 'versus' | 'bots' | 'facts';
+// What Learn goes through: places never met, the whole selection from the
+// top, or only what keeps slipping.
+export type LearnScope = 'new' | 'all' | 'weak';
+export type BotLevel = 'easy' | 'medium' | 'hard' | 'expert';
 export type PromptType = 'country' | 'capital';
 export type Topic = 'world' | 'us-states';
 export type GamePhase = 'idle' | 'playing' | 'paused' | 'gameover';
@@ -77,6 +81,9 @@ export interface GameSettings {
   practicePrompts?: 'country' | 'capital' | 'both'; // what the study modes ask about
   versusPrompts?: 'country' | 'capital' | 'both';
   answerFormats?: QuizFormat; // quizzes only, default 'typed'
+  learnScope?: LearnScope; // default 'new'
+  botLevel?: BotLevel; // default 'medium'
+  botCount?: 1 | 2 | 3; // default 1
   studySize?: 10 | 20 | 40; // places per study session, default 20
   studyNew?: 'none' | 'some' | 'lots'; // how much new material daily study may add
   studyFormats?: 'mixed' | 'typed'; // default 'mixed': vary the cue between recalls

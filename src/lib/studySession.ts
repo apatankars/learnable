@@ -4,7 +4,7 @@ import type {
 import { getDataset, normalizeTopic } from './dataset';
 import { confusionPartners } from './adaptive';
 import {
-  SPACED_GAP_DAYS, elapsedDays, isDue, isOpenMistake, memoryState, memoryStrength, retrievability, srsKey,
+  SPACED_GAP_DAYS, elapsedDays, isDue, isOpenMistake, isStruggling, memoryState, memoryStrength, retrievability, srsKey,
 } from './srs';
 
 export const STUDY_MODES: StudyMode[] = ['daily', 'learn', 'practice', 'mistakes', 'check'];
@@ -18,6 +18,8 @@ export const isStudyMode = (mode: GameMode): mode is StudyMode => (STUDY_MODES a
 //  - Everything is asked cold first, new places included. Trying before being
 //    told helps the answer stick, and skips lessons nobody needed. Learn is
 //    the exception: there you've asked to be shown.
+//  - Going over a whole region is a course: small sets, each shown, asked and
+//    then tested with a few places from earlier sets (see course.ts).
 //  - Right first time means done for today. Asking again would only measure
 //    short-term memory.
 //  - A miss is corrected, then must be recalled twice later in the session,
@@ -28,12 +30,14 @@ export const isStudyMode = (mode: GameMode): mode is StudyMode => (STUDY_MODES a
 //  - Practice goes on for as long as you like. It can't do harm, because
 //    repeats in one sitting don't count as knowing (see srs.ts).
 
-export type StudyKind = 'review' | 'mistake' | 'check' | 'new' | 'mixup';
+// 'lesson' is a place shown again in a course; 'recap' is the test after a set.
+export type StudyKind = 'review' | 'mistake' | 'check' | 'new' | 'mixup' | 'lesson' | 'recap';
 
 export interface StudyItem {
   id: string;
   promptType: PromptType;
   kind: StudyKind;
+  set?: number; // courses only, from 0
 }
 
 export interface StudyPrompt extends StudyItem {
@@ -49,6 +53,7 @@ export interface StudyPlan {
   // Known places used as spacing when there's nothing else left to ask.
   spacers: StudyItem[];
   maxNewMisses: number;
+  sets?: number; // courses only: how many in total
 }
 
 const CHECK_SHARE = 0.15;
@@ -59,7 +64,7 @@ const NEW_MISSES = { none: 0, some: 6, lots: 12 } as const;
 
 type Rng = () => number;
 
-function shuffle<T>(list: T[], rng: Rng): T[] {
+export function shuffle<T>(list: T[], rng: Rng): T[] {
   const out = [...list];
   for (let i = out.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
@@ -73,7 +78,7 @@ export function studyPromptTypes(settings: GameSettings): PromptType[] {
   return p === 'both' ? ['country', 'capital'] : [p];
 }
 
-function inScope(settings: GameSettings): CountryEntry[] {
+export function inScope(settings: GameSettings): CountryEntry[] {
   return getDataset(settings.topic).entries.filter((c) =>
     (settings.includeDependent || c.independent)
     && (settings.regionFilter.length === 0 || settings.regionFilter.includes(c.region)));
@@ -101,11 +106,11 @@ function poolFor(settings: GameSettings, srs: Record<string, SrsCard>, rng: Rng)
   return { cards, unseen: unseen.map(({ id, promptType, kind }) => ({ id, promptType, kind })) };
 }
 
-export interface StudyCounts { due: number; mistakes: number; seen: number; unseen: number }
+export interface StudyCounts { due: number; mistakes: number; struggling: number; seen: number; unseen: number }
 
 export function studyCounts(settings: GameSettings, srs: Record<string, SrsCard>, now = Date.now()): StudyCounts {
   const types = studyPromptTypes(settings);
-  const counts = { due: 0, mistakes: 0, seen: 0, unseen: 0 };
+  const counts = { due: 0, mistakes: 0, struggling: 0, seen: 0, unseen: 0 };
   for (const c of inScope(settings)) {
     for (const promptType of types) {
       const card = srs[srsKey(c.id, promptType)];
@@ -113,6 +118,7 @@ export function studyCounts(settings: GameSettings, srs: Record<string, SrsCard>
       counts.seen++;
       if (isDue(card, now)) counts.due++;
       if (isOpenMistake(card)) counts.mistakes++;
+      if (isStruggling(card, now)) counts.struggling++;
     }
   }
   return counts;
@@ -242,6 +248,7 @@ export class StudySession {
   private repairing: Entry[] = [];
   private finished: Entry[] = [];
   private answered = new Set<Entry>();
+  private lastSeen = new Map<string, number>(); // by place, whatever the question
   private spacers: Entry[];
   private current: Entry | null = null;
   private clock = 0;
@@ -292,12 +299,13 @@ export class StudySession {
     this.current = entry;
     this.clock++;
     entry.lastAsked = this.clock;
-    if (this.plan.mode === 'learn' && entry.kind === 'new' && !entry.taught) {
-      return { id: entry.id, promptType: entry.promptType, kind: entry.kind, format: 'typed', attempt: 0, taught: false };
+    this.lastSeen.set(entry.id, this.clock);
+    if (this.plan.mode === 'learn' && startsWithLesson(entry) && !entry.taught) {
+      return { id: entry.id, promptType: entry.promptType, kind: entry.kind, set: entry.set, format: 'typed', attempt: 0, taught: false };
     }
     entry.asked++;
     entry.lastFormat = this.formatFor(entry);
-    return { id: entry.id, promptType: entry.promptType, kind: entry.kind, format: entry.lastFormat, attempt: entry.asked, taught: Boolean(entry.taught) && entry.asked === 1 };
+    return { id: entry.id, promptType: entry.promptType, kind: entry.kind, set: entry.set, format: entry.lastFormat, attempt: entry.asked, taught: Boolean(entry.taught) && entry.asked === 1 };
   }
 
   // The lesson has been read; ask about it once something else has come between.
@@ -368,11 +376,12 @@ export class StudySession {
     }
     const repairs = [...this.repairing].sort((a, b) => a.readyAt - b.readyAt);
     // An item is ready once enough other questions have been asked since.
-    if (repairs.length && repairs[0].readyAt <= this.clock) return repairs[0];
+    const ready = repairs.find((e) => e.readyAt <= this.clock && this.sinceSeen(e.id) >= 2);
+    if (ready) return ready;
 
     // With this many in play they space each other out.
     if (repairs.length >= (this.plan.mode === 'learn' ? MAX_LEARNING : MAX_REPAIRING)) {
-      const rested = repairs.find((e) => this.clock - e.lastAsked >= GAP_AFTER_LESSON);
+      const rested = repairs.find((e) => this.sinceSeen(e.id) >= GAP_AFTER_LESSON);
       if (rested) return rested;
     }
     if (this.plan.mode === 'practice') {
@@ -382,6 +391,8 @@ export class StudySession {
         const index = this.waiting.findIndex((e) => !recent.has(e.id));
         if (index !== -1) return this.waiting.splice(index, 1)[0];
       }
+    } else if (this.plan.sets) {
+      return this.pickInCourse(repairs);
     } else if (this.waiting.length) {
       return this.waiting.shift()!;
     }
@@ -397,18 +408,45 @@ export class StudySession {
     return null;
   }
 
+  // Nothing is ready to repeat. Finish testing this set before showing the next.
+  private pickInCourse(repairs: Entry[]): Entry | null {
+    const take = (index: number) => this.waiting.splice(index, 1)[0];
+    const lesson = this.waiting.findIndex(startsWithLesson);
+    // Not a place's capital straight after a question about the place.
+    const fresh = this.waiting.findIndex((e) =>
+      startsWithLesson(e) && e.set === this.waiting[lesson].set && this.sinceSeen(e.id) >= 2);
+    if (lesson === 0 && fresh !== -1) return take(fresh);
+
+    // A place still being repaired isn't ready for the test.
+    const held = new Set(this.repairing.map((e) => e.id));
+    const tests = lesson === -1 ? this.waiting : this.waiting.slice(0, lesson);
+    for (const gap of [GAP_AFTER_MISS, 2]) {
+      const index = tests.findIndex((e) => !held.has(e.id) && this.sinceSeen(e.id) >= gap);
+      if (index !== -1) return take(index);
+    }
+    const early = repairs.find((e) => this.sinceSeen(e.id) >= 2);
+    if (early) return early;
+    return lesson === -1 ? null : take(fresh === -1 ? lesson : fresh);
+  }
+
+  private sinceSeen(id: string): number {
+    return this.clock - (this.lastSeen.get(id) ?? -Infinity);
+  }
+
   // Change the cue between recalls so it's the place that's learned, not the
   // question.
   private formatFor(entry: Entry): AnswerFormat {
     if (!this.varied) return 'typed';
     const other: AnswerFormat = entry.promptType === 'country' ? 'locate'
       : capitalNamesPlace(this.plan.topic, entry.id) ? 'typed' : 'reverse';
-    if (entry.asked === 1) return entry.kind === 'new' || this.rng() < 0.5 ? 'typed' : other;
+    if (entry.asked === 1) return startsWithLesson(entry) || this.rng() < 0.5 ? 'typed' : other;
     // First retry repeats the question that was missed; after that, switch.
     if (entry.owed === RECOVERIES) return entry.lastFormat ?? 'typed';
     return entry.lastFormat === 'typed' ? other : 'typed';
   }
 }
+
+const startsWithLesson = (item: StudyItem): boolean => item.kind === 'new' || item.kind === 'lesson';
 
 // "Kuwait City is the capital of which country?" isn't a question.
 function capitalNamesPlace(topic: Topic, id: string): boolean {

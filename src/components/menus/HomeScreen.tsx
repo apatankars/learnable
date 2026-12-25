@@ -1,6 +1,7 @@
 import { lazy, Suspense, useMemo, useState } from 'react';
+import type { ReactNode } from 'react';
 import type { User } from '@supabase/supabase-js';
-import { SettingsPanel } from './SettingsPanel';
+import { RegionPicker, SettingsPanel } from './SettingsPanel';
 import { UserMenu } from '../auth/UserMenu';
 import { Icon } from '../ui/Icon';
 import { Segmented } from '../ui/Segmented';
@@ -9,8 +10,10 @@ import { getTimeMode } from '../../lib/leaderboard';
 import { getDataset } from '../../lib/dataset';
 import { loadGlobeMapModule } from '../../lib/preload';
 import { memoryState } from '../../lib/srs';
-import { isStudyMode, studyCounts } from '../../lib/studySession';
-import type { CountryColorState, GameMode, GameSettings, SrsCard, StudyMode, Topic } from '../../types';
+import { BOT_LEVELS } from '../../lib/bots';
+import { SET_SIZE, clearCourse, courseSets, loadCourse } from '../../lib/course';
+import { inScope, isStudyMode, studyCounts, studyPromptTypes } from '../../lib/studySession';
+import type { CountryColorState, GameMode, GameSettings, LearnScope, SrsCard, StudyMode, Topic } from '../../types';
 
 const OrbisGlobe = lazy(() => loadGlobeMapModule().then((module) => ({ default: module.GlobeMap })));
 
@@ -37,7 +40,7 @@ const isQuiz = (mode: GameMode): mode is QuizMode => mode === 'country' || mode 
 
 const STUDY: { id: StudyMode; label: string; desc: string }[] = [
   { id: 'daily', label: 'Today', desc: 'What’s fading, what you got wrong and a few new places' },
-  { id: 'learn', label: 'Learn', desc: 'Get shown new places, then tested on them' },
+  { id: 'learn', label: 'Learn', desc: 'Get shown places, then tested as you go' },
   { id: 'practice', label: 'Practice', desc: 'As long as you like, on anything you’ve met' },
   { id: 'mistakes', label: 'Fix mistakes', desc: 'Drill what you miss and what you mix it up with' },
   { id: 'check', label: 'Memory check', desc: 'No hints, no feedback until the end: see what stuck' },
@@ -45,8 +48,15 @@ const STUDY: { id: StudyMode; label: string; desc: string }[] = [
 
 const MORE: { id: GameMode; label: string; desc: string; account?: boolean }[] = [
   { id: 'facts', label: 'Facts', desc: 'Population, language and a good story' },
+  { id: 'bots', label: 'Against bots', desc: 'Race computer players, from easy to expert' },
   { id: 'versus', label: 'Versus', desc: 'Race a friend on the same questions', account: true },
 ];
+
+const LEARN_NOTES: Record<LearnScope, string> = {
+  new: 'Places you haven’t met yet.',
+  all: 'Everything here from the top, known or not, in sets of 8 with a test after each. Your progress is kept.',
+  weak: 'Only what you keep missing or have started to forget, shown again and then tested.',
+};
 
 // Settings open below the fold, so bring them into view.
 const scrollToSettings = (el: HTMLElement | null) => el?.scrollIntoView({ block: 'start', behavior: 'smooth' });
@@ -64,6 +74,9 @@ export function HomeScreen({
   const quizLabels: Record<QuizMode, string> = { country: isUs ? 'States' : 'Countries', capital: 'Capitals', both: 'Both' };
 
   const counts = useMemo(() => studyCounts(settings, srs), [settings, srs]);
+  const scope: LearnScope = settings.learnScope ?? 'new';
+  const course = useMemo(() => (mode === 'learn' && scope === 'all' ? loadCourse(settings) : undefined), [mode, scope, settings]);
+  const courseSize = scope === 'weak' ? counts.struggling : inScope(settings).length * studyPromptTypes(settings).length;
   const best = isQuiz(mode)
     ? personalBests[`${mode}_${getTimeMode(settings.timeLimitSeconds, settings.noTimeLimit)}`]
     : undefined;
@@ -99,13 +112,14 @@ export function HomeScreen({
   const region = settings.regionFilter.length ? settings.regionFilter.join(', ') : isUs ? 'all regions' : 'whole world';
   const asks = settings.practicePrompts ?? 'both';
   const summary = (isStudyMode(mode) ? [
-    mode === 'practice' ? 'Until you stop' : `Up to ${settings.studySize ?? 20} places`,
+    mode === 'practice' ? 'Until you stop'
+      : mode === 'learn' && scope !== 'new' ? `${courseSize} to go over in ${Math.ceil(courseSize / SET_SIZE)} ${courseSize <= SET_SIZE ? 'set' : 'sets'}` : `Up to ${settings.studySize ?? 20} places`,
     asks === 'both' ? `${isUs ? 'states' : 'countries'} and capitals` : quizLabels[asks].toLowerCase(),
     region,
   ] : [
     settings.noTimeLimit ? 'No time limit' : settings.timeLimitSeconds === 60 ? '1 minute' : '5 minutes',
     region,
-    ...(mode === 'versus' ? [] : [{
+    ...(mode === 'versus' || mode === 'bots' ? [] : [{
       typed: 'typed answers', locate: 'find it on the map', flag: 'name the flag', mixed: 'mixed questions',
     }[settings.answerFormats ?? 'typed']]),
   ]).join(', ');
@@ -113,12 +127,14 @@ export function HomeScreen({
   const startLabel = !ready ? 'Loading your progress'
     : isQuiz(mode) ? `Start ${mode === 'both' ? 'quiz' : quizLabels[mode].toLowerCase()}`
     : mode === 'daily' ? (counts.seen > 0 ? 'Start today’s session' : 'Start learning')
-    : mode === 'learn' ? 'Learn new places'
+    : mode === 'learn' ? (course ? `Continue: set ${course.done + 1} of ${courseSets(course)}`
+      : scope === 'all' ? 'Start from scratch' : scope === 'weak' ? 'Work on weak spots' : 'Learn new places')
+    : mode === 'bots' ? 'Start match'
     : mode === 'practice' ? 'Start practice'
     : mode === 'mistakes' ? 'Fix mistakes'
     : mode === 'check' ? 'Check my memory' : 'Explore facts';
 
-  const modeRow = (m: { id: GameMode; label: string; desc: string; account?: boolean }, note?: string | null) => (
+  const modeRow = (m: { id: GameMode; label: string; desc: string; account?: boolean }, note?: string | null, options?: ReactNode) => (
     <li key={m.id}>
       <button
         type="button"
@@ -129,7 +145,44 @@ export function HomeScreen({
         <span><b>{m.label}</b>{m.desc}</span>
         {m.account && !user ? <em>Sign in</em> : note ? <em>{note}</em> : null}
       </button>
+      {mode === m.id && options}
     </li>
+  );
+
+  const learnOptions = (
+    <div className="mode-options">
+      <Segmented<LearnScope>
+        label="What to learn"
+        options={[
+          { id: 'new', label: 'New', sub: String(counts.unseen) },
+          { id: 'all', label: 'From scratch', sub: String(counts.seen + counts.unseen) },
+          { id: 'weak', label: 'Struggling', sub: String(counts.struggling) },
+        ]}
+        value={scope}
+        onChange={(id) => setSettings((s) => ({ ...s, learnScope: id }))}
+      />
+      <p className="text-[15px] muted">{LEARN_NOTES[scope]}</p>
+      <RegionPicker settings={settings} onChange={setSettings} />
+    </div>
+  );
+
+  const botLevel = settings.botLevel ?? 'medium';
+  const botOptions = (
+    <div className="mode-options">
+      <Segmented
+        label="Difficulty"
+        options={BOT_LEVELS.map(({ id, label }) => ({ id, label }))}
+        value={botLevel}
+        onChange={(id) => setSettings((s) => ({ ...s, botLevel: id }))}
+      />
+      <p className="text-[15px] muted">{BOT_LEVELS.find((l) => l.id === botLevel)?.desc}</p>
+      <Segmented
+        label="Opponents"
+        options={[{ id: '1', label: '1 bot' }, { id: '2', label: '2 bots' }, { id: '3', label: '3 bots' }]}
+        value={String(settings.botCount ?? 1) as '1' | '2' | '3'}
+        onChange={(id) => setSettings((s) => ({ ...s, botCount: Number(id) as 1 | 2 | 3 }))}
+      />
+    </div>
   );
 
   return (
@@ -171,14 +224,14 @@ export function HomeScreen({
             regionFilter: [],
             // Flags and facts only exist for countries.
             answerFormats: id === 'us-states' && s.answerFormats === 'flag' ? 'typed' : s.answerFormats,
-            mode: id === 'us-states' && (s.mode === 'facts' || s.mode === 'versus') ? 'country' : s.mode,
+            mode: id === 'us-states' && (s.mode === 'facts' || s.mode === 'versus' || s.mode === 'bots') ? 'country' : s.mode,
           }))}
         />
       </div>
 
       <section className="home-section">
         <h2>Study</h2>
-        <ul className="mode-list">{STUDY.map((m) => modeRow(m, badge[m.id]))}</ul>
+        <ul className="mode-list">{STUDY.map((m) => modeRow(m, badge[m.id], m.id === 'learn' ? learnOptions : undefined))}</ul>
       </section>
 
       <section className="home-section">
@@ -194,11 +247,11 @@ export function HomeScreen({
       {!isUs && (
         <section className="home-section">
           <h2>More</h2>
-          <ul className="mode-list">{MORE.map((m) => modeRow(m))}</ul>
+          <ul className="mode-list">{MORE.map((m) => modeRow(m, null, m.id === 'bots' ? botOptions : undefined))}</ul>
         </section>
       )}
 
-      {mode === 'versus' && (
+      {(mode === 'versus' || mode === 'bots') && (
         <div className="mt-5">
           <h3 className="mb-2 text-lg">Play as</h3>
           <div className="flex flex-wrap gap-1">
@@ -236,6 +289,11 @@ export function HomeScreen({
           <div className="grid grid-cols-2 gap-2">
             <button type="button" className="btn btn-primary btn-lg" onClick={() => onStart(settings)}>Host a match</button>
             <button type="button" className="btn btn-lg" onClick={onVersusMode}>Join a match</button>
+          </div>
+        ) : course ? (
+          <div className="grid grid-cols-[1fr_auto] gap-2">
+            <button type="button" className="btn btn-primary btn-lg" disabled={!ready} onClick={() => onStart(settings)}>{startLabel}</button>
+            <button type="button" className="btn btn-lg" disabled={!ready} onClick={() => { clearCourse(settings); onStart(settings); }}>Start over</button>
           </div>
         ) : (
           <button type="button" className="btn btn-primary btn-lg w-full" disabled={!ready} onClick={() => onStart(settings)}>{startLabel}</button>
